@@ -1,0 +1,1 @@
+ALTER TABLE material_plan ADD COLUMN suggested_target integer CHECK(suggested_target>=0);

@@ -1,0 +1,12 @@
+# Bewusst öffentlich bekannte Testwerte, nur für den Loopback-Test.
+services:
+  db:
+    environment:
+      POSTGRES_PASSWORD: werkraum_local_only
+  app:
+    environment:
+      APP_MODE: local-test
+      BASE_URL: http://localhost:8080
+      DATABASE_URL: postgresql://werkraum:werkraum_local_only@db:5432/werkraum
+      UPLOAD_DIR: /srv/werkraum-uploads
+      ENABLE_DEMO: 'true'

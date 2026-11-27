@@ -1,0 +1,1 @@
+CREATE INDEX work_stamps_account_time ON work_stamps (account, stamped_at, id);

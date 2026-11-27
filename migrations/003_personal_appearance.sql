@@ -1,0 +1,1 @@
+ALTER TABLE accounts ADD COLUMN appearance jsonb NOT NULL DEFAULT '{"mode":"system","palette":"blue","custom":[]}'::jsonb;

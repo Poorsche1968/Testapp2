@@ -1,0 +1,37 @@
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-werkraum}
+      POSTGRES_USER: ${POSTGRES_USER:-werkraum}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Datenbankpasswort fehlt}
+    volumes:
+      - db:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+  app:
+    build: .
+    environment:
+      APP_MODE: ${APP_MODE:-production}
+      BASE_URL: ${BASE_URL:?Basis-URL fehlt}
+      DATABASE_URL: ${DATABASE_URL:?Datenbankverbindung fehlt}
+      UPLOAD_DIR: ${UPLOAD_DIR:-/srv/werkraum-uploads}
+      BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:-}
+      BOOTSTRAP_ADMIN_NAME: ${BOOTSTRAP_ADMIN_NAME:-}
+      BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-}
+      ENABLE_DEMO: ${ENABLE_DEMO:-false}
+    ports:
+      - "127.0.0.1:${APP_PORT:-8080}:8080"
+    volumes:
+      - uploads:${UPLOAD_DIR:-/srv/werkraum-uploads}
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+volumes:
+  db:
+  uploads:

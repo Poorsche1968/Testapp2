@@ -1,0 +1,1 @@
+ALTER TABLE accounts ADD COLUMN vehicle_access uuid[];

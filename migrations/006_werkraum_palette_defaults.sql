@@ -1,0 +1,2 @@
+ALTER TABLE accounts ALTER COLUMN appearance SET DEFAULT '{"mode":"system","palette":"ink","custom":[]}'::jsonb;
+UPDATE accounts SET appearance=jsonb_set(appearance,'{palette}','"ink"') WHERE appearance='{"mode":"system","palette":"blue","custom":[]}'::jsonb;
