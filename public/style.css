@@ -640,11 +640,23 @@ tr:last-child td {
 }
 .login {
   width: min(92%, 420px);
-  margin: 12vh auto;
+  margin: clamp(20px, 8vh, 76px) auto;
   padding: 27px;
 }
 .login h1 {
   margin: 8px 0 19px;
+}
+.login .demo {
+  display: inline-block;
+  margin-top: 10px;
+}
+.login-examples {
+  border-top: 1px solid var(--line);
+  margin-top: 20px;
+  padding-top: 14px;
+}
+.login-examples .row {
+  margin-top: 8px;
 }
 details > summary {
   cursor: pointer;

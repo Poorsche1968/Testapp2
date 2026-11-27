@@ -6,6 +6,8 @@ Interne Web-App für Fahrzeugübergaben, Fahrten, Material und Schäden. Die Dem
 
 Die separat gelieferte **Werkraum-Demo.html** lässt sich direkt im Browser öffnen. **Handy-Vorschau.html** öffnet dieselbe Teamansicht in Smartphone-Breite. Beide Dateien nebeneinander ablegen. Der Demo-Datensatz liegt im jeweiligen Browser. Über **Admin → Einstellungen → Erscheinungsbild → Demo zurücksetzen** lässt sich der fiktive Ausgangsstand wiederherstellen.
 
+Beim Start erscheint die Anmeldung. Über **Demo-Team einsetzen** oder **Demo-Admin einsetzen** füllst du die Felder mit einem Beispielkonto und dem fiktiven Passwort aus. Mit **E-Mail merken** wird nach erfolgreicher Anmeldung nur die Adresse für den nächsten Besuch gespeichert. Der Firmen-Login unterstützt das automatische Ausfüllen durch den Passwortmanager des Browsers.
+
 Optional mit Node.js 22 oder neuer aus diesem Projektordner:
 
 ```powershell

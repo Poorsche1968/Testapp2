@@ -1,6 +1,7 @@
 import {
   demoState,
   demoMutation,
+  sample,
   berlin,
   number,
   findVehicles,
@@ -30,9 +31,7 @@ let config,
   notice = '',
   query = '',
   slim = false,
-  role =
-    (params.get('role') === 'employee' ? 'employee' : sessionStorage.role) ||
-    (innerWidth < 651 ? 'employee' : 'admin'),
+  role,
   filter = {},
   vehicleSectionScope,
   weekMonday,
@@ -221,11 +220,14 @@ async function api(path, body) {
   return d;
 }
 async function load() {
-  state = demo
-    ? sessionStorage.werkraumDemoSignedOut === '1'
-      ? { user: null }
-      : demoState(role)
-    : await api('state');
+  if (!demo) {
+    state = await api('state');
+    return;
+  }
+  role = sessionStorage.werkraumDemoAccount;
+  state = sample.users.some((account) => account.id === role)
+    ? demoState(role)
+    : { user: null };
 }
 const look = () => normalizeLook(state?.appearance || defaultLook);
 async function save(action, data, key) {
@@ -1061,49 +1063,84 @@ function show() {
   page = 'home';
   show();
 }
-function login() {
-  if (demo) {
-    root.innerHTML =
-      '<main class="panel login"><span class="demo">DEMO</span><h1>Bei Werkraum anmelden</h1>' +
-      p('Wähle ein fiktives Beispielkonto.') +
-      (notice
-        ? '<p class="notice" role="status">' + esc(notice) + '</p>'
-        : '') +
-      row(
-        btn('Als Team anmelden', 'demoLogin', 'employee', 'primary') +
-          btn('Als Admin anmelden', 'demoLogin', 'admin'),
-      ) +
-      '</main>';
-    return;
+const demoPassword = 'Werkraum-Demo';
+function rememberedEmail(email, remember) {
+  const key = demo ? 'werkraum-demo-email' : 'werkraum-login-email';
+  try {
+    if (email === undefined) return localStorage.getItem(key) || '';
+    if (remember) localStorage.setItem(key, email);
+    else localStorage.removeItem(key);
+  } catch {
+    // Browser storage is optional for sign-in.
+    return '';
   }
+}
+function login() {
+  const stored = rememberedEmail();
+  const examples = demo
+    ? '<section class="login-examples" aria-label="Demo-Zugänge">' +
+      p(
+        'Fiktive Demo-Zugänge. Wähle ein Beispielkonto, um die Felder auszufüllen.',
+      ) +
+      row(
+        btn('Demo-Team einsetzen', 'demoFill', 'employee', 'small') +
+          btn('Demo-Admin einsetzen', 'demoFill', 'admin', 'small'),
+      ) +
+      '</section>'
+    : config?.demo
+      ? btn('Demo öffnen', 'demo')
+      : '';
   root.innerHTML =
     '<main class="panel login"><span class="mark">' +
     icon('brand') +
-    '</span><h1>Werkraum Fahrtenbuch</h1>' +
+    '</span>' +
+    (demo ? '<span class="demo">DEMO</span>' : '') +
+    '<h1>Bei Werkraum anmelden</h1>' +
     (notice ? '<p class="notice" role="status">' + esc(notice) + '</p>' : '') +
     (params.has('v')
       ? p('Nach der Anmeldung wird das ausgewählte Fahrzeug geöffnet.')
       : '') +
-    form(
-      field(
-        'E-Mail',
-        input('email', '', 'type="email" required autocomplete="username"'),
-      ) +
-        field(
-          'Passwort',
-          input(
-            'password',
-            '',
-            'type="password" required autocomplete="current-password"',
-          ),
-        ),
-      'Anmelden',
+    '<form data-save id="login-form" method="post" autocomplete="' +
+    (demo ? 'off' : 'on') +
+    '">' +
+    field(
+      'E-Mail',
+      input(
+        'email',
+        stored,
+        'type="email" required maxlength="240" autocomplete="' +
+          (demo ? 'off' : 'username') +
+          '" autocapitalize="none" spellcheck="false"',
+      ),
     ) +
-    (config?.demo ? btn('Demo öffnen', 'demo') : '') +
+    field(
+      'Passwort',
+      input(
+        'password',
+        '',
+        'type="password" required maxlength="128" autocomplete="' +
+          (demo ? 'off' : 'current-password') +
+          '"',
+      ),
+    ) +
+    check('remember', 'E-Mail merken', Boolean(stored)) +
+    '<p class="error" role="alert"></p><button class="primary" type="submit">Anmelden</button></form>' +
+    examples +
     '</main>';
   bind(async (f) => {
-    await api('login', Object.fromEntries(f));
+    const email = f.get('email').trim().toLowerCase();
+    const password = f.get('password');
+    if (demo) {
+      const account = sample.users.find((item) => item.email === email);
+      if (!account || password !== demoPassword)
+        throw Error('E-Mail oder Demo-Passwort stimmt nicht.');
+      sessionStorage.werkraumDemoAccount = account.id;
+    } else {
+      await api('login', { email, password });
+    }
+    rememberedEmail(email, f.has('remember'));
     await load();
+    page = 'home';
     notice = '';
     routeQR();
     show();
@@ -2021,20 +2058,21 @@ async function handle(b) {
     return;
   }
   if (a === 'logout') {
-    if (demo) sessionStorage.werkraumDemoSignedOut = '1';
+    if (demo) delete sessionStorage.werkraumDemoAccount;
     else await api('logout', {});
     state = { user: null };
     page = 'home';
     return show();
   }
-  if (a === 'demoLogin') {
-    delete sessionStorage.werkraumDemoSignedOut;
-    role = sessionStorage.role = v;
-    await load();
-    page = 'home';
-    notice = '';
-    routeQR();
-    return show();
+  if (a === 'demoFill') {
+    const account = sample.users.find((item) => item.id === v);
+    const form = root.querySelector('#login-form');
+    if (!demo || !account || !form) return;
+    form.elements.email.value = account.email;
+    form.elements.password.value = demoPassword;
+    form.querySelector('.error').textContent = '';
+    form.querySelector('[type=submit]').focus();
+    return;
   }
   if (a === 'profile') {
     page = 'profile';
@@ -2232,7 +2270,7 @@ root.addEventListener('change', async (e) => {
   const x = e.target;
   if (x.closest('#profile-look') && x.dataset.color) profileInput(x);
   if (x.id === 'role') {
-    role = sessionStorage.role = x.value;
+    sessionStorage.werkraumDemoAccount = x.value;
     await load();
     page = 'home';
     notice = '';
