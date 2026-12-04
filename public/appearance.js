@@ -34,7 +34,7 @@ const palette = (values) =>
   Object.fromEntries(keys.map((key, i) => [key, '#' + values.split(' ')[i]]));
 export const presets = {
   werkraum: {
-    name: 'Werkraum-Blau',
+    name: 'Klassik-Blau',
     light: palette(
       'f4f6fa ffffff ffffff 171f32 a9b5cd 172138 55657d a9baff 284cd6 ffffff e0e6ef',
     ),
@@ -72,10 +72,10 @@ export const presets = {
   ink: {
     name: 'Graphit',
     light: palette(
-      'eff0f2 f9fafb ffffff 26282d f3f3f5 212329 585e69 d9e1ef 393f4b ffffff d9dce2',
+      'f5f5f7 ffffff ffffff ffffff 1d1d1f 1d1d1f 636366 007aff 0066d6 ffffff e5e5ea',
     ),
     dark: palette(
-      '18191c 202226 282b32 141519 f0f2f6 f4f5f8 b8bcc6 d9e1ef d9e1ef 282b32 444852',
+      '161618 242426 242426 242426 f5f5f7 f5f5f7 a1a1a6 0a84ff 0066d6 ffffff 38383a',
     ),
   },
 };
@@ -152,9 +152,15 @@ export function applyLook(look = defaultLook) {
     c = paletteColors(look, look.palette, mode);
   root.dataset.theme = mode;
   const linkColor =
-    [c.button, c.accent, c.text, '#000000', '#ffffff'].find(
-      (x) => contrast(x, c.tile) >= 4.5 && contrast(x, c.panel) >= 4.5,
-    ) || c.text;
+    [
+      c.button,
+      c.accent,
+      mode === 'dark' ? '#64b3ff' : '#005fb8',
+      c.text,
+      '#000000',
+      '#ffffff',
+    ].find((x) => contrast(x, c.tile) >= 4.5 && contrast(x, c.panel) >= 4.5) ||
+    c.text;
   const logoColor = (background) =>
     contrast('#000000', background) >= contrast('#ffffff', background)
       ? '#000000'
@@ -165,6 +171,9 @@ export function applyLook(look = defaultLook) {
     '--panel': c.tile,
     '--nav': c.side,
     '--navtext': c.sideText,
+    '--nav-active-ink': [c.accent, c.sideText, '#000000', '#ffffff'].find(
+      (color) => contrast(color, mix(c.side, c.accent, 0.13)) >= 4.5,
+    ),
     '--ink': c.text,
     '--muted': c.muted,
     '--dash-accent': c.accent,
@@ -179,6 +188,9 @@ export function applyLook(look = defaultLook) {
   };
   for (const [name, color] of Object.entries(colors))
     root.style.setProperty(name, color);
+  document
+    .querySelector('meta[name="theme-color"]')
+    ?.setAttribute('content', c.panel);
 }
 export function quickMode() {
   return document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';

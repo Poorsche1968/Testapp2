@@ -8,6 +8,7 @@ const mime = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css',
   '.png': 'image/png',
+  '.svg': 'image/svg+xml',
   '.webmanifest': 'application/manifest+json',
 };
 const port = Number(process.env.DEMO_PORT || 4173);
@@ -44,5 +45,5 @@ http
     createReadStream(path).pipe(res);
   })
   .listen(port, '127.0.0.1', () =>
-    console.log('Werkraum Demo: http://localhost:' + port),
+    console.log('Zeiterfassung Demo: http://localhost:' + port),
   );

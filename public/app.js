@@ -20,9 +20,15 @@ import {
   quickMode,
 } from './appearance.js';
 import { defaultPause, workLabels, workPlaces, workStatus } from './clock.js';
-import { offsetDay, weekRange, weeklyTotals } from './week.js';
+import { paginateTrips, stockDisplay } from './desktop.js';
+import { mountWizard } from './wizard.js';
+import { createWorkArea, clockText, demoWorkChange, demoWorkToday } from './work-area.js';
+import { projectWorkLive } from './work-report.js';
 const root = document.querySelector('#app'),
   params = new URLSearchParams(location.search);
+let loginMode = 'system';
+let vehicleWizard;
+const sidebarBreakpoint = matchMedia('(max-width: 1020px)');
 let config,
   demo,
   state,
@@ -31,11 +37,15 @@ let config,
   notice = '',
   query = '',
   slim = false,
+  vehicleView = 'list',
+  fleetStatus = '',
+  damageStatus = '',
+  materialShortages = false,
+  tripSort = 'newest',
+  tripPage = 0,
   role,
   filter = {},
   vehicleSectionScope,
-  weekMonday,
-  weekRequest = 0,
   tab = 'logo',
   stream;
 const esc = (s) =>
@@ -59,14 +69,19 @@ const paths = {
   damage: 'M12 3 2 20h20z M12 9v4m0 3h.01',
   settings: 'M4 6h16M4 12h16M4 18h16 M8 4v4m8 2v4m-6 2v4',
   week: 'M4 5h16v16H4z M4 10h16m-11-7v4m6-4v4M8 14h2m4 0h2m-8 3h2',
+  work: 'M12 7v5l4 2 M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0',
   qr: 'M3 3h6v6H3z M15 3h6v6h-6z M3 15h6v6H3z M15 15h3v3h3v3m0-6h.01m-6 6h.01',
   search: 'M15 15l5 5 M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0',
   menu: 'M4 6h16M4 12h16M4 18h16',
   sun: 'M12 1v3m0 16v3M1 12h3m16 0h3M4.2 4.2l2.1 2.1m11.4 11.4 2.1 2.1m0-15.6-2.1 2.1M6.3 17.7l-2.1 2.1M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0',
   monitor: 'M3 4h18v13H3z M9 21h6m-3-4v4',
   moon: 'M21 13A9 9 0 0 1 11 3a9 9 0 1 0 10 10z',
-  brand: 'M3 5l5 14 4-9 4 9 5-14m-10 0h2',
   exit: 'M10 4H4v16h6m4-4 4-4-4-4m-4 4h8',
+  list: 'M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01',
+  collapse: 'M3 4h18v16H3z M9 4v16m8-11-3 3 3 3',
+  arrow: 'm9 6 6 6-6 6',
+  plus: 'M12 5v14M5 12h14',
+  close: 'm6 6 12 12M18 6 6 18',
 };
 const icon = (k) =>
   '<svg class="icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="' +
@@ -74,6 +89,7 @@ const icon = (k) =>
   '"/></svg>';
 const nav = {
   home: 'Übersicht',
+  work: 'Arbeitszeit',
   bus: 'Fahrzeuge',
   trip: 'Fahrten',
   material: 'Material',
@@ -83,7 +99,7 @@ const nav = {
 const mobileNav = {
   home: 'Übersicht',
   bus: 'Fahrzeuge',
-  week: 'Woche',
+  work: 'Arbeitszeit',
   settings: 'Einstellungen',
 };
 const btn = (label, action, value = '', cls = '', i = '') =>
@@ -113,6 +129,16 @@ const panel = (title, body, sub = '', right = '') =>
   '</section>';
 const row = (x) => '<div class="row">' + x + '</div>',
   p = (x) => '<p class="muted">' + esc(x) + '</p>';
+const empty = (symbol, title, text = '') =>
+  '<div class="empty-state">' + tile(symbol) + '<strong>' + esc(title) +
+  '</strong>' + (text ? p(text) : '') + '</div>';
+const badge = (label, tone = '') =>
+  '<span class="badge ' + tone + '">' + esc(label) + '</span>';
+const optionList = (items, selected) =>
+  items.map(([value, label]) =>
+    '<option value="' + esc(value) + '"' + (value === selected ? ' selected' : '') +
+    '>' + esc(label) + '</option>',
+  ).join('');
 const field = (label, body, hint = '') =>
   '<label class="field"><span>' +
   esc(label) +
@@ -185,14 +211,15 @@ const options = (list, key = '', placeholder = '', label = (x) => x.name) =>
     )
     .join('') +
   '</select>';
-const table = (cols, rows) =>
+const table = (cols, rows, cards = false) =>
   rows.length
-    ? '<div class="table-wrap"><table><thead><tr>' +
-      cols.map((c) => '<th>' + c + '</th>').join('') +
+    ? '<div class="table-wrap' + (cards ? ' card-table' : '') + '"><table role="table"><thead><tr role="row">' +
+      cols.map((c) => '<th scope="col">' + c + '</th>').join('') +
       '</tr></thead><tbody>' +
       rows
         .map(
-          (r) => '<tr>' + r.map((c) => '<td>' + c + '</td>').join('') + '</tr>',
+          (r) => '<tr role="row">' + r.map((c, i) =>
+            '<td role="cell" data-label="' + esc(cols[i]) + '">' + c + '</td>').join('') + '</tr>',
         )
         .join('') +
       '</tbody></table></div>'
@@ -207,44 +234,112 @@ async function api(path, body) {
       cache: 'no-store',
     });
   } catch {
-    throw new Error(
+    throw Object.assign(new Error(
       'Keine Verbindung. Die Eingaben bleiben erhalten. Bitte erneut versuchen.',
-    );
+    ), { uncertain: true });
   }
   const d = await r.json().catch(() => ({}));
   if (!r.ok)
-    throw new Error(
+    throw Object.assign(new Error(
       d.error ||
         'Der Server hat die Aktion noch nicht bestätigt. Bitte erneut versuchen.',
-    );
+    ), { status: r.status, uncertain: r.status >= 500 });
   return d;
 }
 async function load() {
-  if (!demo) {
-    state = await api('state');
-    return;
+  if (!demo) state = await api('state');
+  else {
+    role = sessionStorage.werkraumDemoAccount;
+    state = sample.users.some((account) => account.id === role)
+      ? demoState(role) : { user: null };
+    if (state.user) state.workToday = demoWorkToday(state);
   }
-  role = sessionStorage.werkraumDemoAccount;
-  state = sample.users.some((account) => account.id === role)
-    ? demoState(role)
-    : { user: null };
+  if (workPending && workPending.owner !== state.user?.id) workPending = undefined;
+  clockUnavailable = false;
+  syncTime();
 }
 const look = () => normalizeLook(state?.appearance || defaultLook);
 async function save(action, data, key) {
-  if (demo) demoMutation(action, data, role);
-  else await api('action/' + action, { ...data, key });
+  if (demo) {
+    if (['workModel','workRules','workCorrection','workReview','workAdminPause'].includes(action))
+      demoWorkChange(demoState(role),action,data);
+    else demoMutation(action, data, role);
+  }
+  else {
+    const result = await api('action/' + action, { ...data, key });
+    if (result.saved !== true) throw Object.assign(
+      Error('Der Server hat den Schreibvorgang noch nicht bestätigt.'), { uncertain: true });
+  }
   try {
     await load();
   } catch {
-    throw Error(
+    throw Object.assign(Error(
       'Auf dem Server gespeichert. Der aktuelle Stand konnte nicht geladen werden. Lade die Seite neu oder sende das unveränderte Formular erneut.',
-    );
+    ), { uncertain: true });
   }
   notice = demo
     ? 'Im Demodatensatz gespeichert.'
     : 'Auf dem Server gespeichert.';
 }
-function shell(title, sub, body) {
+const clockMark =
+  '<img class="mark" src="./icon-192.png" alt="" width="40" height="40">';
+const wordmark =
+  '<span class="brand-copy"><strong>Zeiterfassung</strong><small>Fahrtenbuch</small></span>';
+const roleLabel = (role) =>
+  ({ admin: 'Admin', employee: 'Mitarbeiter/in' })[role] || role;
+const avatar = (name) =>
+  '<span class="avatar" aria-hidden="true">' +
+  esc(
+    name
+      .trim()
+      .split(/\s+/)
+      .slice(0, 2)
+      .map((part) => part[0])
+      .join('')
+      .toLocaleUpperCase('de'),
+  ) +
+  '</span>';
+
+let layoutAccount, sidebarChoice;
+function readLayout() {
+  const account = (demo ? 'demo:' : 'live:') + state.user.id;
+  if (layoutAccount === account) return;
+  layoutAccount = account;
+  let preference;
+  try {
+    preference = JSON.parse(localStorage.getItem('werkraum-layout:' + account));
+  } catch {}
+  sidebarChoice = typeof preference?.slim === 'boolean' ? preference.slim : undefined;
+  slim = sidebarChoice ?? sidebarBreakpoint.matches;
+  vehicleView = preference?.vehicleView === 'grid' ? 'grid' : 'list';
+}
+function saveLayout() {
+  try {
+    localStorage.setItem('werkraum-layout:' + layoutAccount,
+      JSON.stringify({ slim: sidebarChoice, vehicleView }));
+  } catch {}
+}
+const sidebarLabel = () => 'Seitenleiste ' + (slim ? 'ausklappen' : 'einklappen');
+function syncSidebar(button) {
+  button.closest('.layout').classList.toggle('slim', slim);
+  button.setAttribute('aria-expanded', !slim);
+  button.setAttribute('aria-label', sidebarLabel());
+  button.title = sidebarLabel();
+  button.querySelector('span').textContent = sidebarLabel();
+}
+function profileMenu() {
+  return '<details class="sidebar-profile"><summary title="Profilmenü" aria-label="Profilmenü">' +
+    avatar(state.user.name) + '<span class="sidebar-identity"><strong>' +
+    esc(state.user.name) + '</strong><small>' + esc(roleLabel(state.user.role)) +
+    '</small></span></summary><div class="profile-popover" aria-label="Kontoaktionen">' +
+    '<div class="profile-user">' + avatar(state.user.name) + '<div class="profile-identity"><strong>' +
+    esc(state.user.name) + '</strong>' + p(roleLabel(state.user.role)) + '</div></div>' +
+    btn('Erscheinungsbild', 'profile', 'appearance', '', 'sun') +
+    btn('Kontoeinstellungen', 'profile', '', '', 'settings') +
+    btn('Abmelden', 'logout', '', 'danger', 'exit') + '</div></details>';
+}
+function shell(title, sub, body, actions = '') {
+  readLayout();
   const navItems = (mobile) =>
     Object.entries(mobile ? mobileNav : nav)
       .map(([key, label]) => {
@@ -257,25 +352,26 @@ function shell(title, sub, body) {
           'material',
           'damage',
         ].includes(page);
-        return btn(
+        const active = page === destination || (key === 'bus' && page === 'vehicle') ||
+          (mobile && key === 'bus' && vehiclePage) ||
+          (!mobile && key === 'settings' && page === 'profile');
+        const item = btn(
           label,
           'nav',
           destination,
-          page === destination || (mobile && key === 'bus' && vehiclePage)
-            ? 'on'
-            : '',
+          active ? 'on' : '',
           key,
         );
+        return active ? item.replace('<button ', '<button aria-current="page" ') : item;
       })
       .join('');
-  const mark = '<span class="mark">' + icon('brand') + '</span>',
-    logo = state.logo
-      ? '<span class="theme-logo" style="--logo-image:url(&quot;' +
-        esc(state.logo) +
-        '&quot;)"><img src="' +
-        esc(state.logo) +
-        '" alt="Firmenlogo"></span>'
-      : null;
+  const logo = state.logo
+    ? '<span class="theme-logo" style="--logo-image:url(&quot;' +
+      esc(state.logo) +
+      '&quot;)"><img src="' +
+      esc(state.logo) +
+      '" alt="Firmenlogo"></span>'
+    : null;
   const date = new Intl.DateTimeFormat('de-DE', {
     dateStyle: 'full',
     timeZone: 'Europe/Berlin',
@@ -285,43 +381,39 @@ function shell(title, sub, body) {
     (slim ? 'slim ' : '') +
     (admin() ? '' : 'employee') +
     '"><aside><div class="brand">' +
-    (logo ||
-      mark +
-        '<span><strong>Werkraum</strong><small>Fahrtenbuch</small></span>') +
-    '</div><nav class="nav">' +
+    (logo || clockMark) +
+    wordmark +
+    '</div><nav class="nav" aria-label="Hauptnavigation">' +
     navItems(false) +
-    '</nav><div class="navfoot">' +
-    btn('Seitenleiste einklappen', 'collapse', '', '', 'menu') +
+    '</nav><div class="navfoot">' + profileMenu() +
+    btn(sidebarLabel(), 'collapse', '', '', 'collapse')
+      .replace('<button ', '<button aria-expanded="' + !slim + '" ') +
     '</div></aside><div><header class="top"><div class="mobile-brand">' +
-    (logo || mark + '<strong>Werkraum</strong>') +
-    '</div><strong class="desktop-only">Fahrtenbuch <span class="muted">/ ' +
-    esc(title) +
-    '</span></strong><div class="controls">' +
+    (logo || clockMark) +
+    wordmark +
+    '</div><div class="desktop-only breadcrumb" aria-label="Navigationspfad"><span>Fahrtenbuch</span>' +
+    icon('arrow') + (page === 'vehicle' && bus() ? btn('Fahrzeuge', 'nav', 'bus', 'crumb') + icon('arrow') : '') +
+    '<strong>' + esc(title) + '</strong></div><div class="controls">' +
     (demo
-      ? '<span class="demo">DEMO</span><select aria-label="Demo-Ansicht" id="role"><option value="admin">Admin</option><option value="employee">Team</option></select>'
+      ? '<select aria-label="Demo-Ansicht" id="role"><option value="admin">Admin</option><option value="employee">Team</option></select>'
       : '') +
     btn('Hell- oder Dunkelmodus', 'theme', '', 'iconbutton', 'moon') +
-    '<button type="button" class="profile-button" aria-label="Profil und Einstellungen" title="Profil und Einstellungen" data-act="profile"><span class="avatar" aria-hidden="true">' +
-    esc(
-      state.user.name
-        .split(/\s+/)
-        .slice(0, 2)
-        .map((x) => x[0])
-        .join(''),
-    ) +
-    '</span><strong class="account-name">' +
+    '<button type="button" class="profile-button" aria-label="Profil und Einstellungen" title="Profil und Einstellungen" data-act="profile">' +
+    avatar(state.user.name) +
+    '<span class="account-name"><strong>' +
     esc(state.user.name) +
-    '</strong></button></div></header><main class="content" data-page="' +
+    '</strong><small>' +
+    esc(roleLabel(state.user.role)) +
+    '</small></span></button></div></header><main class="content" data-page="' +
     esc(page === 'home' && title === 'Übersicht' ? 'home' : 'detail') +
-    '">' +
+    '" data-section="' + esc(page) + '">' +
     (notice ? '<p class="notice" role="status">' + esc(notice) + '</p>' : '') +
-    '<div class="title"><div><h1>' +
+    '<div class="title"><div><h1 tabindex="-1">' +
     esc(title) +
-    '</h1><p>' +
-    esc(sub) +
-    '</p></div><span class="date muted">' +
-    esc(date) +
-    '</span></div>' +
+    '</h1>' + (sub ? p(sub) : '') +
+    '</div><div class="title-actions">' + actions +
+    (page === 'home' ? '<span class="date muted">' + icon('week') + esc(date) + '</span>' : '') +
+    '</div></div>' +
     body +
     '</main></div><nav class="mobile-nav" aria-label="Mobile Navigation">' +
     navItems(true) +
@@ -329,45 +421,77 @@ function shell(title, sub, body) {
   if (demo) root.querySelector('#role').value = role;
 }
 function vehicleRows() {
-  const found = findVehicles(state.vehicles, query);
+  const fleet = page === 'bus';
+  const found = findVehicles(state.vehicles, query).filter((v) =>
+    !fleet || !fleetStatus || Boolean(v.busy) === (fleetStatus === 'busy'),
+  );
+  const cards = fleet && vehicleView === 'grid';
   return found.length
-    ? found
+    ? '<div class="' + (cards ? 'vehicle-grid' : 'vehicle-list') + '">' + found
         .map(
-          (v) =>
-            '<div class="vehicle">' +
+          (v) => {
+            const damages = state.damages.filter((d) => d.vehicle === v.id && !d.closed).length;
+            const shortages = v.material.filter(missing).length;
+            const stock = shortages ? shortages + ' Artikel mit Fehlbestand'
+              : v.material.some((m) => m.qty == null || m.target == null)
+                ? 'Bestand teilweise erfasst'
+                : v.material.length ? 'Soll erreicht' : 'Bestand nicht erfasst';
+            return '<article class="vehicle fleet-vehicle">' +
             tile('bus') +
             '<div class="vehicle-info"><h3>' +
             esc(v.name) +
             '</h3>' +
-            p(v.plate + ' · ' + (v.model || '')) +
+            '<p class="vehicle-meta"><span class="plate">' + esc(v.plate) + '</span>' +
+            (v.model ? '<span>' + esc(v.model) + '</span>' : '') + '</p>' +
+            (fleet ? '<p class="fleet-health muted">' +
+              esc((damages ? damages + ' offen' : 'Keine offenen Schäden') + ' · ' + stock) +
+              '</p>' : '') +
             '</div>' +
-            status(v) +
+            '<div class="fleet-details">' + status(v) +
+            (v.last != null ? '<span class="muted">' + km(v.last) + '</span>' : '') + '</div>' +
             btn('Details', 'vehicle', v.id, 'small') +
-            '</div>',
+            '</article>';
+          },
         )
-        .join('')
-    : p('Kein passendes Fahrzeug gefunden.');
+        .join('') + '</div>'
+    : empty('bus', 'Keine Fahrzeuge gefunden', 'Passe die Suche oder den Statusfilter an.');
 }
-const search = () =>
-  '<div class="search">' +
+const press = (label, action, value, active, i) => btn(label, action, value, active ? 'on' : '', i)
+  .replace('<button ', '<button aria-pressed="' + active + '" ');
+const search = (fleet = false) =>
+  '<div class="fleet-toolbar"><div class="search">' +
   icon('search') +
   '<input id="plate-search" value="' +
   esc(query) +
-  '" placeholder="Kennzeichen oder Bus suchen" aria-label="Kennzeichen oder Bus suchen" autocomplete="off"></div><div id="vehicle-results">' +
+  '" placeholder="Kennzeichen oder Bus suchen" aria-label="Kennzeichen oder Bus suchen" autocomplete="off"></div>' +
+  (fleet ? '<select id="fleet-status" aria-label="Fahrzeugstatus">' +
+    optionList([['', 'Alle Status'], ['available', 'Verfügbar'], ['busy', 'Übernommen']], fleetStatus) +
+    '</select><div class="segmented" role="group" aria-label="Fahrzeugansicht">' +
+    press('Liste', 'vehicleView', 'list', vehicleView === 'list', 'list') +
+    press('Kacheln', 'vehicleView', 'grid', vehicleView === 'grid', 'home') + '</div>' : '') +
+  '</div><div id="vehicle-results">' +
   vehicleRows() +
   '</div>';
+function stockIndicator(m) {
+  const { label, tone, ratio } = stockDisplay(m);
+  return '<div class="stock-cell">' + (m.qty == null ? '' : esc(diff(m))) +
+    (ratio != null ? '<progress class="' + tone + '" max="100" value="' + ratio +
+      '" aria-label="' + esc(m.name + ': ' + diff(m)) + '"></progress>' : '') +
+    badge(label, tone) + '</div>';
+}
 const material = (v) =>
   v.material.length
     ? table(
         ['Artikel', 'Einheit', 'Bestand', 'Zustand'],
         v.material.map((m) => [
-          esc(m.name),
+          '<strong>' + esc(m.name) + '</strong>',
           esc(m.unit),
-          esc(diff(m)),
-          esc(m.state || '—'),
+          stockIndicator(m),
+          esc(m.state || 'Nicht dokumentiert'),
         ]),
+        true,
       )
-    : p('Bestand noch nicht erfasst');
+    : empty('material', 'Bestand noch nicht erfasst', 'Über die Bestandsaufnahme können Artikel und Mengen eingetragen werden.');
 const trips = () =>
   state.trips.filter(
     (t) =>
@@ -386,25 +510,44 @@ const tripTable = (rows, edit = false) =>
       'Start',
       'Ende',
       'Dauer',
-      ...(edit && admin() ? [''] : []),
+      ...(edit && admin() ? ['Aktion'] : []),
     ],
     rows.map((t) => [
       esc(t.vehicleName),
       esc(t.driverName),
       esc(t.jobName || '—'),
-      when(t.start),
-      when(t.end),
+      '<span class="tabular">' + when(t.start) + '</span>',
+      '<span class="tabular">' + (t.end ? when(t.end) : badge('Läuft')) + '</span>',
       duration(t.start, t.end),
       ...(edit && admin()
         ? [t.end ? btn('Korrigieren', 'correctTrip', t.id, 'small') : '']
         : []),
     ]),
+    true,
   );
+const tripSortOptions = [
+  ['newest', 'Neueste zuerst'], ['oldest', 'Älteste zuerst'],
+  ['vehicle', 'Fahrzeug A–Z'], ['driver', 'Fahrer/in A–Z'], ['duration', 'Längste Dauer zuerst'],
+];
+function tripResults(matching) {
+  if (!matching.length) return empty('trip', 'Keine passenden Fahrten', 'Prüfe den Zeitraum und die ausgewählten Filter.');
+  const { page: activePage, pages, offset, displayed } = paginateTrips(matching, tripSort, tripPage);
+  tripPage = activePage;
+  return '<div class="table-toolbar">' +
+    p((offset + 1) + '–' + (offset + displayed.length) + ' von ' + matching.length + ' Fahrten') +
+    field('Sortierung', '<select id="trip-sort">' + optionList(tripSortOptions, tripSort) + '</select>') +
+    '</div>' + tripTable(displayed, true) +
+    (pages > 1 ? '<div class="pagination">' +
+      btn('Zurück', 'tripPage', '-1').replace('<button ', tripPage === 0 ? '<button disabled ' : '<button ') +
+      p('Seite ' + (tripPage + 1) + ' von ' + pages) +
+      btn('Weiter', 'tripPage', '1').replace('<button ', tripPage === pages - 1 ? '<button disabled ' : '<button ') +
+      '</div>' : '');
+}
 function current() {
   const a = state.active,
     v = a && state.vehicles.find((x) => x.id === a.vehicle);
   return (
-    '<section class="panel action"><div class="hero-icon">' +
+    '<section class="panel action quick-action"><div class="hero-icon">' +
     tile(a?.trip ? 'trip' : 'bus') +
     '</div><h2>' +
     esc(
@@ -429,183 +572,78 @@ function current() {
         : btn('Fahrt starten', 'start', '', 'primary', 'trip') +
           btn('Bus zurückgeben', 'return', '', '', 'bus')
       : btn('QR-Code scannen', 'scan', '', 'primary', 'qr') +
-        btn('Kennzeichen eingeben', 'search', '', '', 'search')) +
+        btn('Kennzeichen eingeben', 'search', '', '', 'search') +
+        btn('Fahrzeug auswählen', 'nav', 'bus', 'mobile-action', 'bus')) +
     '</div></section>'
   );
 }
-function workClock() {
-  const stamps = state.workStamps || [];
-  const last = stamps[0];
-  const status = workStatus(last);
-  let controls;
-  if (status === 'out') {
-    controls =
-      field(
-        'Arbeitsort',
-        '<select id="work-location"><option value="office">Büro</option><option value="field">Außendienst</option></select>',
-      ) + btn('Kommen', 'workStamp', 'arrive', 'primary', 'trip');
-  } else {
-    controls = row(
-      (status === 'paused'
-        ? btn('Pause beenden', 'workStamp', 'resume', 'primary')
-        : btn('Pause beginnen', 'workStamp', 'pause', 'primary') +
-          btn(
-            last.location === 'office' ? 'In den Außendienst' : 'Ins Büro',
-            'workStamp',
-            'location',
-          )) + btn('Gehen', 'workStamp', 'leave', '', 'exit'),
-    );
-  }
-  const details = stamps.length
-    ? '<details><summary>Meine letzten Stempelzeiten</summary>' +
-      workTable(stamps.slice(0, 20)) +
-      '</details>'
-    : '';
-  const plan = state.workPausePlan;
-  const schedule = plan
-    ? p(
-        (plan.phase === 'waiting'
-          ? 'Automatischer Pausenbeginn: '
-          : 'Automatisches Pausenende: ') + when(plan.dueAt),
-      )
-    : '';
-  return panel(
-    'Arbeitszeit',
-    '<div class="work-clock">' +
-      schedule +
-      controls +
-      details +
-      '<div class="row">' +
-      btn('Wochenansicht', 'nav', 'week', 'small', 'week') +
-      '</div></div>',
-    status === 'out'
-      ? last
-        ? 'Ausgestempelt am ' + when(last.at)
-        : 'Noch nicht eingestempelt'
-      : (status === 'paused' ? 'In Pause' : workPlaces[last.location]) +
-          ' · seit ' +
-          when(last.at),
-  );
-}
-function workTable(stamps, team = false) {
-  return table(
-    [...(team ? ['Mitarbeitende'] : []), 'Zeit', 'Aktion', 'Arbeitsort'],
-    stamps.map((stamp) => [
-      ...(team ? [esc(stamp.name)] : []),
-      esc(when(stamp.at)),
-      esc(workLabels[stamp.event] + (stamp.automatic ? ' · automatisch' : '')),
-      esc(workPlaces[stamp.location]),
-    ]),
-  );
-}
-const weekDayLabel = new Intl.DateTimeFormat('de-DE', {
-  weekday: 'long',
-  day: '2-digit',
-  month: '2-digit',
-  timeZone: 'Europe/Berlin',
-});
-const weekDateLabel = new Intl.DateTimeFormat('de-DE', {
-  dateStyle: 'medium',
-  timeZone: 'Europe/Berlin',
-});
-const hoursAndMinutes = (milliseconds) => {
-  const minutes = Math.floor(milliseconds / 60000);
-  return (
-    Math.floor(minutes / 60) +
-    ':' +
-    String(minutes % 60).padStart(2, '0') +
-    ' Std.'
-  );
+const activeWork = () => state.workToday?.live?.last || state.workStamps?.[0] || null;
+const syncTime = () => {
+  clockAnchor = { server:Date.parse(state?.workToday?.now), sampled:performance.now() };
 };
-async function weekPage() {
-  const current = weekRange().monday;
-  const range = weekRange(weekMonday || current);
-  weekMonday = range.monday;
-  const label =
-    weekDateLabel.format(range.limits[0]) +
-    ' – ' +
-    weekDateLabel.format(range.limits[6]);
-  shell(
-    'Wochenansicht',
-    'Meine Arbeitszeit und Pausen von Montag bis Sonntag.',
-    panel(
-      label,
-      '<div id="week-result" aria-live="polite">' +
-        p('Woche wird geladen …') +
-        '</div>',
-      '',
-      '<div class="row week-controls">' +
-        btn('Vorherige Woche', 'weekStep', '-7', 'small') +
-        btn('Diese Woche', 'weekStep', 'current', 'small') +
-        (range.monday < current
-          ? btn('Nächste Woche', 'weekStep', '7', 'small')
-          : '') +
-        '</div>',
-    ),
-  );
-  const request = ++weekRequest;
-  const target = root.querySelector('#week-result');
-  try {
-    let data;
-    if (demo) {
-      const own = demoState(role).workStamps;
-      data = {
-        before: own.find((stamp) => Date.parse(stamp.at) < range.limits[0]),
-        stamps: own
-          .filter(
-            (stamp) =>
-              Date.parse(stamp.at) >= range.limits[0] &&
-              Date.parse(stamp.at) < range.limits[7],
-          )
-          .reverse(),
-        now: new Date().toISOString(),
-      };
-    } else
-      data = await api('work/week?day=' + encodeURIComponent(range.monday));
-    if (!target.isConnected || request !== weekRequest) return;
-    const days = weeklyTotals(range, data, Date.parse(data.now));
-    const total = (key) =>
-      hoursAndMinutes(days.reduce((sum, day) => sum + day[key], 0));
-    target.innerHTML =
-      '<div class="week-totals"><div><strong>' +
-      total('working') +
-      '</strong><span>Arbeitszeit</span></div>' +
-      '<div><strong>' +
-      total('paused') +
-      '</strong><span>Pause</span></div></div>' +
-      '<div class="week-days">' +
-      days
-        .map((day, index) => {
-          const sub =
-            'Arbeit ' +
-            hoursAndMinutes(day.working) +
-            ' · Pause ' +
-            hoursAndMinutes(day.paused);
-          const title = weekDayLabel.format(range.limits[index]);
-          return day.stamps.length
-            ? '<details class="week-day"><summary><strong>' +
-                esc(title) +
-                '</strong><span>' +
-                sub +
-                '</span></summary>' +
-                workTable(day.stamps) +
-                '</details>'
-            : '<div class="week-day"><strong>' +
-                esc(title) +
-                '</strong><span>' +
-                (day.working || day.paused ? sub : 'Keine Einträge') +
-                '</span></div>';
-        })
-        .join('') +
-      '</div>';
-  } catch (error) {
-    if (!target.isConnected || request !== weekRequest) return;
-    target.innerHTML =
-      '<p class="error" role="alert">' +
-      esc(error.message) +
-      '</p>' +
-      btn('Erneut laden', 'weekStep', '0', 'small');
-  }
+const workStatusText = (last) => workStatus(last) === 'out' ? (last ? 'Ausgestempelt' : 'Nicht eingestempelt') :
+  workStatus(last) === 'paused' ? 'In Pause' : 'Eingestempelt';
+function liveWorkMetrics(wholeShift = false) {
+  return projectWorkLive(state.workToday,performance.now() - clockAnchor.sampled,
+    state.workPausePlan?.dueAt,wholeShift);
+}
+function workClock() {
+  const last = activeWork(), status = workStatus(last), day = state.workToday?.day;
+  const pending = workPending?.owner === state.user.id;
+  const place = status === 'out' ? '—' : workPlaces[last.location];
+  const controls = pending ? btn('Speicherstatus prüfen','workStamp','retry','primary','trip') :
+    status === 'out' ? field('Arbeitsort','<select id="work-location"><option value="office">Büro</option><option value="field">Außendienst</option></select>') +
+      btn('Kommen','workStamp','arrive','primary','trip') :
+    row((status === 'paused' ? btn('Pause beenden','workStamp','resume','primary','trip') :
+      btn('Pause beginnen','workStamp','pause','primary','trip') +
+      btn(last.location === 'office' ? 'In den Außendienst' : 'Ins Büro','workStamp','location')) +
+      btn('Gehen','workCheckout','','','exit'));
+  const t = liveWorkMetrics(), plan = state.workPausePlan;
+  const metric = (label,key) => '<div><dt>' + label + '</dt><dd data-work-metric="' + key + '">' + clockText(t[key]) + '</dd></div>';
+  const metricStatic = (label,value) => '<div><dt>' + label + '</dt><dd>' + esc(value) + '</dd></div>';
+  return panel('Meine Arbeitszeit',
+    '<div class="work-clock"><div class="clock-display work-live"><time data-work-metric="working">' + clockText(t.working) +
+    '</time><small>Nettoarbeit heute · Berliner Zeit</small></div><dl class="work-facts">' +
+    metric('Brutto heute','gross') + metric('Manuelle Pause','manualPause') + metric('Automatisch geplant','automaticPause') +
+    metricStatic('Arbeitsbeginn',when(state.workToday?.live?.start || day?.start)) + metricStatic('Arbeitsort',place) + '</dl>' +
+    (status === 'paused' ? '<p class="notice">Pause läuft seit <strong data-work-metric="pause">' + clockText(t.pause) +
+      '</strong>' + (last.automatic ? ' · automatisch geplant' : '') + '.</p>' : '') +
+    (plan ? p((plan.phase === 'waiting' ? 'Geplanter Pausenbeginn: ' : 'Geplantes Pausenende: ') + when(plan.dueAt)) : '') +
+    (day?.warnings || []).map((message) => '<p class="notice">' + esc(message) + '</p>').join('') +
+    (pending ? '<p class="error">Speicherstatus unklar. Bitte prüfe die Serverbestätigung.</p>' : '') +
+    '<p class="muted" data-work-connection></p>' + controls +
+    row(btn('Wochenansicht','workEnter','calendar','small','week') + btn('Arbeitszeit öffnen','workEnter','live','small','trip')) +
+    '</div>', '', '<span class="work-state">' + icon('trip') + badge(workStatusText(last), status === 'working' ? 'good' : status === 'paused' ? 'alert' : '') + '</span>');
+}
+let clockTimer, clockAnchor, workPending, clockUnavailable = false;
+function paintDashboardClock() {
+  clearTimeout(clockTimer);
+  const values = root.querySelectorAll('[data-work-metric]');
+  if (!values.length || document.hidden) return;
+  const t = liveWorkMetrics();
+  for (const node of values) node.textContent = clockText(t[node.dataset.workMetric]);
+  for (const node of root.querySelectorAll('[data-work-connection]'))
+    node.textContent = clockUnavailable ? 'Verbindung unterbrochen · letzter bestätigter Stand mit begrenzter Fortschreibung.' : '';
+  clockTimer = setTimeout(paintDashboardClock,1000);
+}
+function showCheckout() {
+  const metrics = liveWorkMetrics(true), last = activeWork(), form = document.createElement('dialog');
+  form.className = 'image-dialog work-checkout';
+  form.setAttribute('aria-label','Arbeitszeit abschließen');
+  const serverEstimate = clockAnchor?.server + Math.max(0,performance.now() - clockAnchor?.sampled);
+  form.innerHTML = '<h2>Arbeitszeit abschließen</h2>' +
+    p('Beginn: ' + when(state.workToday?.live?.start) + ' · Voraussichtliches Ende: ' +
+      (Number.isFinite(serverEstimate) ? when(serverEstimate) : 'bei Serverbestätigung')) +
+    p('Schicht: ' + clockText(metrics.gross) + ' brutto · ' +
+      clockText(metrics.manualPause + metrics.automaticPause) + ' Pause · ' + clockText(metrics.working) + ' netto') +
+    p('Arbeitsorte der Schicht: ' + ((state.workToday?.live.shift?.locations || state.workToday?.day.locations || []).map((place) => workPlaces[place]).join(', ') || '—')) +
+    (workStatus(last) === 'paused' ? '<p class="notice">Die laufende Pause endet zusammen mit der Arbeitszeit.</p>' : '') +
+    (state.active ? '<p class="notice">Fahrzeug und Fahrt bleiben übernommen beziehungsweise geöffnet.</p>' : '') +
+    '<form method="dialog" class="row"><button autofocus type="submit">Weiter arbeiten</button>' +
+    btn('Arbeitszeit beenden','workStamp','leave','primary','exit') + '</form>';
+  root.querySelector('main').append(form);
+  form.addEventListener('close',() => { form.remove(); root.querySelector('[data-act=workCheckout]')?.focus(); },{once:true});
+  form.showModal();
 }
 function vehicleNav(id = vehicleSectionScope) {
   const selectedVehicle = state.vehicles.find((v) => v.id === id);
@@ -629,32 +667,45 @@ function vehicleNav(id = vehicleSectionScope) {
   );
 }
 let workRefresh;
-function refreshWorkClock(retry = false) {
+function refreshWorkClock() {
   clearTimeout(workRefresh);
   const clock = root.querySelector('.work-clock')?.closest('section');
-  const { workPausePlan: plan, user } = state || {};
-  if (!clock || !plan || document.hidden) return;
-  workRefresh = setTimeout(
-    async () => {
-      if (!clock.isConnected || document.hidden) return;
-      try {
-        const latest = demo ? demoState(role) : await api('state');
-        if (!clock.isConnected || latest.user?.id !== user.id) return;
-        state.workPausePlan = latest.workPausePlan;
-        state.workStamps = latest.workStamps;
-        const open = clock.querySelector('details')?.open;
+  const owner = state?.user?.id;
+  if (!clock || !owner || document.hidden) return;
+  const due = state.workPausePlan?.dueAt ? Date.parse(state.workPausePlan.dueAt) - clockAnchor?.server : 30000;
+  workRefresh = setTimeout(async () => {
+    if (!clock.isConnected || document.hidden) return;
+    if (root.querySelector('dialog[open]') || clock.querySelector('button:disabled')) return refreshWorkClock();
+    try {
+      const latest = demo ? demoState(role) : await api('state');
+      if (!clock.isConnected || state.user?.id !== owner) return;
+      if (latest.user?.id !== owner) {
+        clockUnavailable = true;
+        clock.querySelectorAll('button').forEach((button) => { button.disabled = true; });
+        paintDashboardClock();
+        return;
+      }
+      if (demo) latest.workToday = demoWorkToday(latest);
+      const previous = state.workToday;
+      const oldPlan = state.workPausePlan;
+      state.workToday = latest.workToday;
+      state.workPausePlan = latest.workPausePlan;
+      state.workStamps = latest.workStamps;
+      syncTime();
+      clockUnavailable = false;
+      if (previous?.live?.last?.at !== latest.workToday?.live?.last?.at ||
+          previous?.day?.day !== latest.workToday?.day?.day ||
+          oldPlan?.dueAt !== latest.workPausePlan?.dueAt ||
+          String(previous?.day?.warnings) !== String(latest.workToday?.day?.warnings)) {
         const template = document.createElement('template');
         template.innerHTML = workClock();
-        if (open && template.content.querySelector('details'))
-          template.content.querySelector('details').open = true;
         clock.replaceWith(template.content);
-        refreshWorkClock();
-      } catch {
-        refreshWorkClock(true);
+        workArea.updateTimeline();
       }
-    },
-    Math.max(retry ? 10000 : 1500, new Date(plan.dueAt) - Date.now() + 100),
-  );
+      paintDashboardClock();
+    } catch { clockUnavailable = true; paintDashboardClock(); }
+    refreshWorkClock();
+  },Math.min(30000,Math.max(1200,Number.isFinite(due) ? due + 100 : 30000)));
 }
 function pauseSettingsPage() {
   const settings = state.workPause || defaultPause;
@@ -778,36 +829,37 @@ function dashboard() {
     shortages = state.vehicles.flatMap((v) =>
       v.material.filter(missing).map((m) => [v, m]),
     );
-  const stat = (label, count, help, i, t = '') =>
-    '<div class="stat"><div class="stat-head">' +
+  const stat = (label, count, help, i, dest, t = '') =>
+    '<button type="button" class="stat" data-act="dashboardLink" data-val="' + dest + '"><span class="stat-head">' +
     tile(i, t) +
-    label +
-    '</div><b>' +
+    '<span>' + label + '</span>' + icon('arrow') +
+    '</span><b>' +
     count +
     '</b><small>' +
     help +
-    '</small></div>';
-  const signal = (i, a, b) =>
-    '<div class="signal">' +
+    '</small></button>';
+  const signal = (i, a, b, vehicle) =>
+    '<button type="button" class="signal signal-link" data-act="dashboardLink" data-val="' + i +
+    '" data-vehicle="' + esc(vehicle) + '">' +
     tile(i, 'alert') +
-    '<div><h3>' +
+    '<span class="signal-copy"><strong>' +
     esc(a) +
-    '</h3>' +
-    p(b) +
-    '</div></div>';
+    '</strong><small>' + esc(b) + '</small></span>' + icon('arrow') + '</button>';
   return (
     '<div class="stats">' +
-    stat('Verfügbare Busse', available, 'Zur Übernahme bereit', 'bus', 'good') +
+    stat('Verfügbare Busse', available, 'Zur Übernahme bereit', 'bus', 'available', 'good') +
     stat(
       'Übernommene Busse',
       state.vehicles.length - available,
       'Aktuell in Nutzung',
       'trip',
+      'busy',
     ) +
     stat(
       'Offene Schäden',
       open.length,
       'In der Fahrzeugflotte',
+      'damage',
       'damage',
       'alert',
     ) +
@@ -816,9 +868,10 @@ function dashboard() {
       new Set(shortages.map(([v]) => v.id)).size,
       'Abweichung vom Soll',
       'material',
+      'shortages',
       'alert',
     ) +
-    '</div><div class="dashboard"><div class="stack">' +
+    '</div><div class="dashboard' + (state.active ? ' active-vehicle' : '') + '"><div class="stack mobile-fleet-area">' +
     panel(
       'Fahrzeugflotte',
       search(),
@@ -826,11 +879,12 @@ function dashboard() {
     ) +
     panel(
       'Letzte Fahrten',
-      tripTable(state.trips.slice(0, 4)),
+      state.trips.length ? tripTable(state.trips.slice(0, 4)) :
+        empty('trip', 'Noch keine Fahrten', 'Gespeicherte Fahrten werden hier angezeigt.'),
       'Fahrtzeiten in Europe/Berlin',
       btn('Alle Fahrten', 'nav', 'trip', 'small'),
     ) +
-    '</div><div class="stack right">' +
+    '</div><div class="stack right mobile-work-area">' +
     current() +
     workClock() +
     panel(
@@ -843,12 +897,13 @@ function dashboard() {
             d.description,
             state.vehicles.find((v) => v.id === d.vehicle)?.name +
               ' · Offener Schaden',
+            d.vehicle,
           ),
         )
         .join('') +
         shortages
           .slice(0, 3)
-          .map(([v, m]) => signal('material', m.name, v.name + ' · ' + diff(m)))
+          .map(([v, m]) => signal('material', m.name, v.name + ' · ' + diff(m), v.id))
           .join('') || p('Alles in Ordnung.'),
       'Material und Fahrzeugzustand',
     ) +
@@ -857,29 +912,41 @@ function dashboard() {
 }
 function details() {
   const v = bus(),
-    open = state.damages.filter((d) => d.vehicle === v.id && !d.closed);
+    open = state.damages.filter((d) => d.vehicle === v.id && !d.closed),
+    recent = state.trips.filter((t) => t.vehicle === v.id).slice(0, 5),
+    own = state.active?.vehicle === v.id;
   return (
     panel(
-      v.name + ' · ' + v.plate,
-      row(
+      'Fahrzeugstatus',
+      '<dl class="vehicle-facts"><div><dt>Kennzeichen</dt><dd>' + esc(v.plate) +
+      '</dd></div><div><dt>Modell</dt><dd>' + esc(v.model || 'Nicht hinterlegt') +
+      '</dd></div><div><dt>Letzter bestätigter Stand</dt><dd>' + km(v.last) +
+      '</dd></div><div><dt>Letzte Rückgabe</dt><dd>' + when(v.returned) +
+      '</dd></div></dl>' + row(
         (!v.busy && !state.active
           ? btn('Bus übernehmen', 'take', '', 'primary', 'bus')
           : '') +
+          (own ? (state.active.trip
+            ? btn('Fahrt beenden', 'end', '', 'primary', 'trip')
+            : btn('Fahrt starten', 'start', '', 'primary', 'trip') +
+              btn('Bus zurückgeben', 'return', '', '', 'bus')) : '') +
           btn('Schaden melden', 'report', '', '', 'damage') +
           btn('Bestandsaufnahme', 'inventory', v.id) +
           (admin()
             ? btn('Bearbeiten', 'saveVehicle', v.id) +
+              btn('Soll-Liste', 'saveMaterial', v.id) +
               btn('QR-Code drucken', 'qr')
             : ''),
       ),
-      v.model,
+      '',
       status(v),
     ) +
-    panel(
+    '<div class="detail-grid">' + panel(
       'Letzter bestätigter Rückgabezustand',
-      p(when(v.returned) + ' · ' + km(v.last)) +
-        photos(v.photos) +
-        open
+      v.photos?.length ? photos(v.photos) : p('Keine Rückgabefotos vorhanden.'),
+      v.returned ? when(v.returned) : '',
+    ) + panel('Offene Schäden',
+        open.length ? open
           .map(
             (d) =>
               '<div class="signal">' +
@@ -891,15 +958,11 @@ function details() {
               photos(d.photos) +
               '</div></div>',
           )
-          .join('') +
-        v.material
-          .filter(missing)
-          .map((m) => p(m.name + ' · ' + diff(m)))
-          .join('') +
-        '<details><summary>Vollständige Materialliste</summary>' +
-        material(v) +
-        '</details>',
-    ) +
+          .join('') : p('Keine offenen Schäden.'),
+    ) + '</div>' +
+    panel('Materialübersicht', material(v)) +
+    panel('Letzte Fahrten', recent.length ? tripTable(recent) : p('Keine Fahrten verfügbar.'), '',
+      '<div data-vehicle="' + esc(v.id) + '">' + btn('Alle Fahrten', 'vehicleSection', 'trip') + '</div>') +
     (admin()
       ? panel(
           'Fahrzeughistorie',
@@ -926,36 +989,71 @@ function details() {
       : '')
   );
 }
+function damageOverview() {
+  const visible = state.damages.filter((d) =>
+    (!vehicleSectionScope || d.vehicle === vehicleSectionScope) &&
+    (!damageStatus || Boolean(d.closed) === (damageStatus === 'closed')));
+  const filters = '<div class="panel filter-strip">' +
+    field('Status', '<select id="damage-status">' + optionList([
+      ['', 'Alle Schäden'], ['open', 'Offene Schäden'],
+      ...(admin() ? [['closed', 'Erledigte Schäden']] : []),
+    ], damageStatus) + '</select>') +
+    field('Fahrzeug', '<select id="damage-vehicle">' + optionList([
+      ['', 'Alle Fahrzeuge'], ...state.vehicles.map((v) => [v.id, v.name + ' · ' + v.plate]),
+    ], vehicleSectionScope || '') + '</select>') + p(visible.length + ' Treffer') + '</div>';
+  const cards = visible.map((d) => {
+    const vehicle = state.vehicles.find((v) => v.id === d.vehicle);
+    const images = d.photos.map((url, index) => {
+      const alt = 'Schadensfoto ' + (index + 1) + ' · ' + (vehicle?.name || d.place) + ' · ' + d.description;
+      return '<button type="button" class="damage-image" data-act="viewDamagePhoto" aria-label="' +
+        esc('Vergrößern: ' + alt) + '"><img loading="lazy" src="' + esc(url) +
+        '" alt="' + esc(alt) + '"></button>';
+    }).join('');
+    return '<article class="panel damage-card"><header class="panel-head"><div><p class="muted">' +
+      esc(vehicle?.name || 'Fahrzeug') + '</p><h2>' + esc(d.description) + '</h2></div>' +
+      badge(d.closed ? 'Erledigt' : 'Offen', d.closed ? 'good' : 'alert') + '</header>' +
+      '<dl class="damage-meta"><div><dt>Position</dt><dd>' + esc(d.place || 'Nicht dokumentiert') +
+      '</dd></div><div><dt>Gemeldet am</dt><dd>' + when(d.created) + '</dd></div></dl>' +
+      (images ? '<div class="damage-gallery">' + images + '</div>' : p('Keine Fotos vorhanden.')) +
+      (admin() && !d.closed ? row(btn('Bearbeiten', 'saveDamage', d.id) +
+        btn('Als erledigt markieren', 'closeDamage', d.id)) : '') + '</article>';
+  });
+  return filters + (cards.length ? '<div class="damage-grid">' + cards.join('') + '</div>' :
+    '<section class="panel">' + empty('damage', 'Keine Schäden für diese Auswahl', 'Wähle einen anderen Status oder ein anderes Fahrzeug.') + '</section>');
+}
 function show() {
   clearTimeout(workRefresh);
-  applyLook(look());
+  clearTimeout(clockTimer);
+  applyLook(state?.user ? look() : { ...defaultLook, mode: loginMode });
   if (!state?.user) return login();
   if (page === 'profile') return profilePage();
-  if (page === 'week') return weekPage();
+  if (page === 'week') { page = 'work'; workArea.open('calendar'); }
+  if (page === 'work') return workArea.render();
   if (page === 'home') {
     shell(
       'Übersicht',
       'Fahrzeuge, laufende Fahrten und offene Hinweise im Blick.',
       dashboard(),
     );
+    paintDashboardClock();
     return refreshWorkClock();
   }
   if (page === 'bus')
     return shell(
       'Fahrzeuge',
-      'Fahrzeug auswählen und Zustand prüfen.',
+      state.vehicles.length + (state.vehicles.length === 1 ? ' sichtbares Fahrzeug' : ' sichtbare Fahrzeuge'),
       vehicleNav(null) +
         panel(
           'Fahrzeugflotte',
-          search(),
+          search(true),
           'Letzte drei oder vier Ziffern genügen.',
-          admin() ? btn('Fahrzeug anlegen', 'saveVehicle') : '',
         ),
+      admin() ? btn('Fahrzeug anlegen', 'saveVehicle', '', 'primary', 'plus') : '',
     );
   if (page === 'vehicle' && bus())
     return shell(
-      'Fahrzeugdetails',
-      'Zustand, Material und Übergabe.',
+      bus().name,
+      'Fahrzeugdetails · ' + bus().plate,
       vehicleNav(selected) + details(),
     );
   if (page === 'trip') {
@@ -963,8 +1061,8 @@ function show() {
       label = (j) => j.number + ' · ' + j.name;
     const filters =
       '<form id="filters" class="formgrid">' +
-      field('Von', input('from', filter.from, 'type="date"')) +
-      field('Bis', input('to', filter.to, 'type="date"')) +
+      field('Startdatum', input('from', filter.from, 'type="date"')) +
+      field('Enddatum', input('to', filter.to, 'type="date"')) +
       field('Fahrzeug', options(state.vehicles, 'vehicle', 'Alle Fahrzeuge')) +
       (admin()
         ? field(
@@ -973,7 +1071,8 @@ function show() {
           )
         : '') +
       field('Auftrag', options(state.jobs, 'job', 'Alle Aufträge', label)) +
-      '<button>Filtern</button></form>';
+      '<div class="row filter-actions"><button class="primary">Filter anwenden</button>' +
+      btn('Filter zurücksetzen', 'resetTripFilters') + '</div><p class="error" role="alert"></p></form>';
     const totals = admin()
       ? state.jobs
           .map((j) => {
@@ -995,11 +1094,10 @@ function show() {
       vehicleNav(vehicleSectionScope || filter.vehicle) +
         panel(
           'Fahrtenbuch',
-          filters + tripTable(rows, true),
-          '',
-          admin() ? btn('CSV exportieren', 'csv') : '',
+          btn('Filter öffnen', 'mobileTripFilters', '', 'mobile-action', 'settings') + filters + tripResults(rows),
         ) +
         (totals ? panel('Dauer pro Auftrag', totals) : ''),
+      admin() ? btn('CSV exportieren', 'csv') : '',
     );
   }
   if (page === 'material')
@@ -1007,8 +1105,11 @@ function show() {
       'Material',
       'Soll und zuletzt bestätigter Bestand je Fahrzeug.',
       vehicleNav() +
-        state.vehicles
-          .filter((v) => !vehicleSectionScope || v.id === vehicleSectionScope)
+        (materialShortages ? '<div class="row">' + badge('Nur Fahrzeuge mit Fehlbestand', 'alert') +
+          btn('Alle Bestände', 'nav', 'material') + '</div>' : '') +
+        (state.vehicles
+          .filter((v) => (!vehicleSectionScope || v.id === vehicleSectionScope) &&
+            (!materialShortages || v.material.some(missing)))
           .map((v) =>
             panel(
               v.name,
@@ -1020,8 +1121,8 @@ function show() {
               ),
             ),
           )
-          .join('') +
-        ((demo || config.demo) && !vehicleSectionScope
+          .join('') || '<section class="panel">' + empty('material', 'Keine Fahrzeuge für diese Auswahl') + '</section>') +
+        (demo && !vehicleSectionScope && !materialShortages
           ? panel(
               'Büroausrüstung',
               p('Tachymeter · GNSS-Empfänger'),
@@ -1033,31 +1134,7 @@ function show() {
     return shell(
       'Schäden',
       'Fahrzeugschäden dokumentieren und nachverfolgen.',
-      vehicleNav() +
-        (state.damages
-          .filter(
-            (d) => !vehicleSectionScope || d.vehicle === vehicleSectionScope,
-          )
-          .map((d) =>
-            panel(
-              d.description,
-              p(d.place + ' · ' + when(d.created)) +
-                photos(d.photos) +
-                (admin() && !d.closed
-                  ? row(
-                      btn('Bearbeiten', 'saveDamage', d.id) +
-                        btn('Als erledigt markieren', 'closeDamage', d.id),
-                    )
-                  : ''),
-              state.vehicles.find((v) => v.id === d.vehicle)?.name,
-              '<span class="badge ' +
-                (d.closed ? 'good' : 'alert') +
-                '">' +
-                (d.closed ? 'Erledigt' : 'Offen') +
-                '</span>',
-            ),
-          )
-          .join('') || panel('Schäden', p('Keine Schäden erfasst.'))),
+      vehicleNav() + damageOverview(),
     );
   if (page === 'settings' && admin()) return settings();
   page = 'home';
@@ -1091,15 +1168,15 @@ function login() {
       ? btn('Demo öffnen', 'demo')
       : '';
   root.innerHTML =
-    '<main class="panel login"><span class="mark">' +
-    icon('brand') +
-    '</span>' +
-    (demo ? '<span class="demo">DEMO</span>' : '') +
-    '<h1>Bei Werkraum anmelden</h1>' +
+    '<div class="login-screen"><main class="panel login"><div class="login-brand">' +
+    clockMark +
+    '<div><h1>Zeiterfassung</h1><p class="muted">Fahrtenbuch</p></div>' +
+    btn('Hell- oder Dunkelmodus', 'loginTheme', '', 'iconbutton', 'moon') + '</div>' +
     (notice ? '<p class="notice" role="status">' + esc(notice) + '</p>' : '') +
     (params.has('v')
       ? p('Nach der Anmeldung wird das ausgewählte Fahrzeug geöffnet.')
       : '') +
+    '<h2 class="login-heading">Anmelden</h2>' +
     '<form data-save id="login-form" method="post" autocomplete="' +
     (demo ? 'off' : 'on') +
     '">' +
@@ -1126,7 +1203,7 @@ function login() {
     check('remember', 'E-Mail merken', Boolean(stored)) +
     '<p class="error" role="alert"></p><button class="primary" type="submit">Anmelden</button></form>' +
     examples +
-    '</main>';
+    '</main></div>';
   bind(async (f) => {
     const email = f.get('email').trim().toLowerCase();
     const password = f.get('password');
@@ -1155,8 +1232,10 @@ function routeQR() {
     page = 'vehicle';
   } else notice = 'Dieser QR-Code gehört zu keinem freigegebenen Fahrzeug.';
 }
-const formPage = (title, body) =>
-  shell(title, '', '<div class="panel details">' + body + '</div>');
+const formPage = (title, body) => {
+  shell(title, '', '<section class="panel details form-surface">' + body + '</section>');
+  root.querySelector('h1')?.focus();
+};
 function bind(fn) {
   const node = root.querySelector('form[data-save]'),
     key = uid();
@@ -1166,12 +1245,17 @@ function bind(fn) {
       err = node.querySelector('.error');
     if (b.disabled) return;
     b.disabled = true;
+    b.setAttribute('aria-busy', 'true');
+    const label = b.textContent;
+    b.textContent = 'Wird verarbeitet …';
     err.textContent = '';
     try {
       await fn(new FormData(node), node, key);
     } catch (e) {
       err.textContent = e.message;
       b.disabled = false;
+      b.removeAttribute('aria-busy');
+      b.textContent = label;
       if (e.message.includes('Kilometerstand')) node.elements.km?.focus();
       else if (/Zeit|vor der Übernahme|nach dem Start/.test(e.message))
         node.elements.time?.focus();
@@ -1179,6 +1263,53 @@ function bind(fn) {
   };
 }
 function wire(action, fn, next = 'home') {
+  const form = root.querySelector('form[data-save]');
+  if (form.querySelector('[data-step]')) {
+    const vehicle = bus();
+    const operation = { take: 'Fahrzeug übernehmen', return: 'Fahrzeug zurückgeben',
+      inventory: 'Bestandsaufnahme speichern' }[action];
+    form.querySelector('[type=submit]').textContent = operation;
+    vehicleWizard = mountWizard(form, {
+      vehicle, operation, account: state.user.id, key: uid(),
+      payload: fn,
+      relevant(condition, node) {
+        if (condition === 'odometer') return !node.querySelector('#odo-discrepancy').hidden;
+        if (condition === 'material') return node.elements.material.value === 'change';
+        return node.elements.damageToggle.checked;
+      },
+      overview(node) {
+        const result = node.querySelector('#return-summary')?.textContent || operation;
+        const shortages = node.elements.material?.value === 'none'
+          ? vehicle.material.filter(missing).map((item) => item.name + ' · ' + diff(item)) : [];
+        return [result, ...shortages].join(' · ');
+      },
+      async refresh(account) {
+        if (demo) {
+          if (sessionStorage.werkraumDemoAccount !== account)
+            throw Error('Das Demokonto wurde gewechselt. Öffne den Vorgang erneut.');
+          return;
+        }
+        const fresh = await api('state');
+        if (!fresh.user || fresh.user.id !== account)
+          throw Object.assign(Error('Die Sitzung ist abgelaufen oder das Konto wurde gewechselt. Öffne die Anmeldung in einem anderen Reiter, bevor du den Status erneut prüfst.'), { status: 401 });
+      },
+      save: (payload, key) => save(action, payload, key),
+      done() {
+        vehicleWizard = undefined;
+        page = next;
+        show();
+        root.querySelector('h1')?.focus();
+        window.scrollTo(0, 0);
+      },
+      cancel() {
+        vehicleWizard = undefined;
+        page = bus() ? 'vehicle' : 'home';
+        show();
+        root.querySelector('h1')?.focus();
+      },
+    });
+    return;
+  }
   bind(async (f, n, key) => {
     await save(action, fn(f, n), key);
     page = next;
@@ -1188,7 +1319,7 @@ function wire(action, fn, next = 'home') {
 }
 function file(label, k, required = false, logo = false) {
   return (
-    '<div class="photo-input" data-photo="' +
+    '<div class="photo-input" data-required="' + required + '" data-photo="' +
     esc(k) +
     '">' +
     field(
@@ -1357,37 +1488,43 @@ const required = 'required maxlength="120"',
   reason = () =>
     field('Grund', input('reason', '', 'required maxlength="500"'));
 const standard = ['Außen', 'Laderaum', 'Materialschubladen'];
+function step(id, label, body, condition = '', symbol = 'list') {
+  return '<section data-step="' + esc(id) + '" data-label="' + esc(label) +
+    '" data-when="' + esc(condition) + '">' + tile(symbol) + body + '</section>';
+}
+function damageSteps(materialReference = '') {
+  return step('damage-choice', 'Schaden melden', check('damageToggle', 'Schaden melden', false) +
+    (materialReference ? '<details><summary>Materialliste ansehen</summary>' + materialReference + '</details>' : ''), '', 'damage') +
+    step('damage-location', 'Betroffene Stelle', field('Betroffene Stelle',
+      input('place', '', 'required maxlength="120"')), 'damage', 'damage') +
+    step('damage-description', 'Beschreibung', field('Beschreibung',
+      '<textarea name="description" required maxlength="1000"></textarea>'), 'damage', 'damage') +
+    step('damage-photo', 'Schadensfoto', file('Schadensfoto', 'damagePhoto'), 'damage', 'damage');
+}
 function edit(action, key) {
   const a = state.active;
   if (['start', 'end', 'return'].includes(action)) selected = a.vehicle;
   if (['inventory', 'saveMaterial'].includes(action)) selected = key;
   const v = bus();
   const odo = (hint) =>
-    field('Kilometerstand am Tacho', num('km', '', 'required'), hint) +
+    step('odometer', 'Kilometerstand am Tacho', field('Kilometerstand am Tacho',
+      num('km', '', 'required data-unit="km"'), hint) + p('Einheit: Kilometer'), '', 'bus') +
+    step('odometer-reason', 'Begründung bei abweichendem Stand',
     '<div id="odo-discrepancy" hidden>' +
     field(
       'Begründung bei abweichendem Stand',
       input('reason', '', 'maxlength="500"'),
     ) +
-    '<p class="muted" id="odo-comparison" aria-live="polite"></p></div><details><summary>Tachofoto hinzufügen (optional)</summary>' +
-    file('Tachofoto', 'odo') +
-    '</details>';
+    '<p class="muted" id="odo-comparison" aria-live="polite"></p></div>', 'odometer', 'bus') +
+    step('odometer-photo', 'Tachofoto', file('Tachofoto', 'odo'), '', 'bus');
   if (action === 'take') {
     formPage(
       'Bus übernehmen',
       form(
-        p(v.name + ' · ' + v.plate) +
-          odo('Letzte Rückgabe: ' + km(v.last)) +
-          '<details><summary>Zustandsfoto hinzufügen (optional)</summary>' +
-          file('Zustandsfoto', 'takeCondition') +
-          '</details><details><summary>Abweichung melden und Material ansehen</summary>' +
-          btn('Schaden melden', 'toggleDamage') +
-          '<div id="damage-fields" hidden>' +
-          damageFields() +
-          '</div>' +
-          material(v) +
-          '</details>' +
-          timeField(action),
+        odo('Letzte Rückgabe: ' + km(v.last)) +
+          step('condition-photo', 'Zustandsfoto', file('Zustandsfoto', 'takeCondition'), '', 'bus') +
+          damageSteps(material(v)) +
+          step('timestamp', 'Übernahmezeit', timeField(action), '', 'trip'),
         'Übernahme bestätigen',
       ),
     );
@@ -1432,7 +1569,7 @@ function edit(action, key) {
     ];
     const changes = v.material
       .map(
-        (m, i) =>
+        (m, i) => step('material:' + m.name, m.name,
           '<div class="inventory-row" data-return-item="' +
           i +
           '"><div class="formgrid">' +
@@ -1451,37 +1588,29 @@ function edit(action, key) {
           field('Zustand', input('s' + i, m.state || '', 'maxlength="120"')) +
           '</div><p class="inventory-delta muted" aria-live="polite">' +
           esc(materialDelta(m.qty, m.target ?? m.suggestedTarget, m.unit)) +
-          '</p></div>',
+          '</p></div>', 'material', 'material'),
       )
       .join('');
     formPage(
       'Bus zurückgeben',
       form(
-        p(v.name + ' · ' + v.plate) +
-          odo('Übernahme: ' + km(a.km)) +
-          '<h2>Zustandsfotos</h2>' +
-          (demo
-            ? btn('Alle Pflichtfotos als Beispiel verwenden', 'allPhotos')
-            : '') +
-          slots.map((s) => file(s, s, v.requirements.includes(s))).join('') +
-          '<h2>Material</h2>' +
+        odo('Übernahme: ' + km(a.km)) +
+          slots.map((s, index) => step('photo:' + s, s,
+            (demo && index === 0 ? btn('Alle Pflichtfotos als Beispiel verwenden', 'allPhotos') : '') +
+            file(s, s, v.requirements.includes(s)), '', 'bus')).join('') +
+          step('material-choice', 'Material bei Rückgabe',
+          '<div class="wizard-deficit">' +
           v.material
             .filter(missing)
             .map((m) => p(m.name + ' · ' + diff(m)))
-            .join('') +
+            .join('') + '</div>' +
           field(
             'Material bei Rückgabe',
             '<select name="material"><option value="none">Keine Änderungen</option><option value="change">Materialänderung erfassen</option></select>',
-          ) +
-          '<div id="changes" hidden>' +
-          changes +
-          '</div>' +
-          btn('Schaden melden', 'toggleDamage') +
-          '<div id="damage-fields" hidden>' +
-          damageFields() +
-          '</div>' +
-          timeField(action) +
-          '<p class="summary" id="return-summary">Zusammenfassung · Übernahme bei ' +
+          ), '', 'material') +
+          changes + damageSteps() +
+          step('timestamp', 'Rückgabezeit', timeField(action), '', 'trip') +
+          '<p hidden class="summary" id="return-summary">Zusammenfassung · Übernahme bei ' +
           km(a.km) +
           '.</p>',
         'Rückgabe bestätigen',
@@ -1534,7 +1663,9 @@ function edit(action, key) {
     const target = action === 'saveMaterial',
       editable = target || !v.material.some((m) => m.target != null);
     const item = (m = {}) =>
-      '<div class="inventory-row"><div class="formgrid">' +
+      '<div class="inventory-row"' + (target ? '' : ' data-step="' +
+        esc(m.name ? 'item:' + m.name : 'new:' + uid()) + '"') + '>' +
+      (target ? '' : tile('material')) + '<div class="formgrid">' +
       field(
         'Artikel',
         input('name', m.name, editable ? 'maxlength="120"' : 'readonly'),
@@ -1763,7 +1894,7 @@ function damageValues(f, n) {
   };
 }
 function embedded(f, n) {
-  return !n.querySelector('#damage-fields').hidden ? damageValues(f, n) : null;
+  return f.has('damageToggle') ? damageValues(f, n) : null;
 }
 function settings() {
   const tabs = [
@@ -1774,12 +1905,15 @@ function settings() {
     ['audit', 'Korrekturen'],
   ];
   const bar =
-    '<div class="tabs">' +
-    tabs.map(([k, l]) => btn(l, 'tab', k, tab === k ? 'on' : '')).join('') +
-    '</div>';
+    '<nav class="panel settings-nav tabs" aria-label="Einstellungsbereiche">' +
+    tabs.map(([k, l], index) => press(l, 'tab', k, tab === k,
+      ['sun', 'settings', 'trip', 'list', 'damage'][index])).join('') +
+    '</nav>';
   let body = '';
   if (tab === 'logo')
-    body = panel(
+    body = panel('Persönliches Erscheinungsbild',
+      row(btn('Darstellung und Farben', 'profile', 'appearance', '', 'sun')),
+      'Hell, Dunkel oder System sowie Farbpaletten mit Live-Vorschau.') + panel(
       'Firmenlogo importieren',
       (state.logo
         ? '<img class="logo-preview" src="' +
@@ -1788,29 +1922,26 @@ function settings() {
         : '') +
         form(
           file('PNG-Datei mit Transparenz', 'logo', true, true) +
-            (state.logo ? btn('Logo entfernen', 'removeLogo') : ''),
+            (state.logo ? btn('Logo entfernen', 'removeLogo', '', 'danger') : ''),
           'Logo speichern',
         ),
       'Das Logo erscheint auf hellen Flächen schwarz und auf dunklen weiß. Die Vorschau zeigt die Originaldatei.',
     );
   if (demo && tab === 'logo')
-    body += panel('Beispieldaten', btn('Demo zurücksetzen', 'resetDemo'));
+    body += panel('Beispieldaten', btn('Demo zurücksetzen', 'resetDemo', '', 'danger'));
   if (tab === 'users')
     body = panel(
       'Konten',
       state.users
         .map(
           (u) =>
-            '<article class="account-item"><div><h3>' +
+            '<article class="account-item"><div class="profile-user">' + avatar(u.name) + '<div><h3>' +
             esc(u.name) +
             '</h3>' +
             p(
-              u.email +
-                ' · ' +
-                (u.role === 'admin' ? 'Admin' : 'Mitarbeiter/in') +
-                (u.disabled ? ' · deaktiviert' : ''),
+              u.email + ' · ' + roleLabel(u.role),
             ) +
-            '</div>' +
+            '</div>' + badge(u.disabled ? 'Deaktiviert' : 'Aktiv', u.disabled ? 'alert' : 'good') + '</div>' +
             row(
               btn('Bearbeiten', 'saveUser', u.id, 'small') +
                 btn('Passwort setzen', 'setPassword', u.id, 'small'),
@@ -1824,8 +1955,9 @@ function settings() {
   if (tab === 'work')
     body = panel(
       'Arbeitszeiten im Team',
-      workTable(state.teamWorkStamps || [], true),
-      'Die letzten 500 Stempelvorgänge. Alle Zeiten werden in Berliner Ortszeit angezeigt.',
+      row(btn('Mitarbeiterübersicht öffnen','workEnter','team','primary') +
+        btn('Modelle und Regeln öffnen','workEnter','models')),
+      'Zeiterfassung, Korrekturen und Berichte werden im Arbeitszeitbereich verwaltet.',
     );
   if (tab === 'jobs')
     body = panel(
@@ -1873,7 +2005,8 @@ function settings() {
           )
           .join('') || p('Keine Korrekturen vorhanden.'),
       );
-  shell('Einstellungen', 'Verwaltung für das Büro.', bar + body);
+  shell('Einstellungen', 'Unternehmen und Zugänge verwalten.',
+    '<div class="settings-layout">' + bar + '<div class="stack">' + body + '</div></div>');
   if (tab === 'logo')
     wire('logo', (_, n) => ({ url: uploaded(n, 'logo', true) }), 'settings');
 }
@@ -1990,36 +2123,158 @@ function csv() {
 }
 async function handle(b) {
   const { act: a, val: v } = b.dataset;
+  if (a === 'loginTheme') {
+    loginMode = quickMode();
+    applyLook({ ...defaultLook, mode: loginMode });
+    return;
+  }
+  if (vehicleWizard?.form.isConnected) {
+    const wizard = vehicleWizard;
+    if (a === 'cancel') return wizard.requestLeave(() => {
+      vehicleWizard = undefined;
+      page = 'vehicle';
+      show();
+      root.querySelector('h1')?.focus();
+    });
+    if (!wizard.form.contains(b) && !['theme', 'collapse'].includes(a)) {
+      return wizard.requestLeave(() => {
+        vehicleWizard = undefined;
+        delete wizard.form.dataset.dirty;
+        handle(b).catch((error) => { notice = error.message; show(); });
+      });
+    }
+    if (['timeNow', 'timeExample', 'example', 'allPhotos'].includes(a)) wizard.markChanged();
+  }
+  const draft = root.querySelector('form[data-dirty]');
+  if (draft && (!draft.contains(b) || ['cancel', 'passwordBack'].includes(a)) &&
+      !['theme', 'collapse', 'viewDamagePhoto'].includes(a) && !confirm('Ungespeicherte Eingaben verwerfen?')) return;
   stop();
+  if (a === 'viewDamagePhoto') {
+    const image = b.querySelector('img').cloneNode();
+    image.loading = 'eager';
+    const dialog = document.createElement('dialog');
+    dialog.className = 'image-dialog';
+    dialog.setAttribute('aria-label', image.alt);
+    dialog.innerHTML = '<div class="dialog-head"><h2>Schadensfoto</h2><form method="dialog"><button autofocus aria-label="Schadensfoto schließen">' + icon('close') + 'Schließen</button></form></div>';
+    dialog.append(image);
+    dialog.addEventListener('close', () => {
+      dialog.remove();
+      b.focus();
+    }, { once: true });
+    root.append(dialog);
+    dialog.showModal();
+    return;
+  }
+  if (a === 'mobileTripFilters') {
+    const filterForm = root.querySelector('#filters');
+    const placeholder = document.createComment('Fahrtenfilter');
+    const dialog = document.createElement('dialog');
+    dialog.className = 'image-dialog filter-dialog';
+    dialog.setAttribute('aria-label', 'Fahrtenfilter');
+    dialog.innerHTML = '<div class="dialog-head"><h2>Fahrtenfilter</h2><form method="dialog"><button>Schließen</button></form></div>';
+    filterForm.before(placeholder);
+    dialog.append(filterForm);
+    root.querySelector('main').append(dialog);
+    dialog.addEventListener('close', () => {
+      placeholder.replaceWith(filterForm);
+      dialog.remove();
+      b.focus();
+    }, { once: true });
+    dialog.showModal();
+    return;
+  }
+  if (a === 'dashboardLink') {
+    vehicleSectionScope = b.dataset.vehicle || undefined;
+    damageStatus = v === 'damage' ? 'open' : '';
+    materialShortages = v === 'shortages';
+    fleetStatus = ['available', 'busy'].includes(v) ? v : '';
+    query = '';
+    notice = '';
+    page = fleetStatus ? 'bus' : v === 'damage' ? 'damage' : 'material';
+    show();
+    root.querySelector('h1').focus();
+    window.scrollTo(0, 0);
+    return;
+  }
+  if (a === 'vehicleView') {
+    vehicleView = v;
+    saveLayout();
+    root.querySelector('#vehicle-results').innerHTML = vehicleRows();
+    root.querySelectorAll('[data-act=vehicleView]').forEach((button) => {
+      const active = b === button;
+      button.classList.toggle('on', active);
+      button.setAttribute('aria-pressed', active);
+    });
+    return;
+  }
+  if (a === 'resetTripFilters' || a === 'tripPage') {
+    if (a === 'resetTripFilters') {
+      filter = {};
+      vehicleSectionScope = undefined;
+      tripPage = 0;
+    } else tripPage = Math.max(0, tripPage + Number(v));
+    show();
+    (root.querySelector('[data-act="' + a + '"][data-val="' + v + '"]:not(:disabled)') ||
+      root.querySelector('#trip-sort'))?.focus();
+    return;
+  }
   if (a === 'setPassword') return passwordPage(v);
   if (a === 'workSettings') return pauseSettingsPage();
   if (a === 'passwordBack') {
     page = v === 'admin' ? 'settings' : 'profile';
     return show();
   }
+  if (a === 'workEnter') {
+    page = 'work';
+    workArea.open(v || 'live');
+    notice = '';
+    show();
+    root.querySelector('h1')?.focus({preventScroll:true});
+    window.scrollTo(0,0);
+    return;
+  }
+  if (a === 'workCheckout') return showCheckout();
+  if (['workView','workMode','workDay','workPerson','workRequest','workOffset','workExport','workReload','workReportRange'].includes(a))
+    return workArea.interact(a,v);
   if (a === 'workStamp') {
     if (b.disabled) return;
-    const location =
-      v === 'arrive'
-        ? root.querySelector('#work-location').value
-        : v === 'location'
-          ? state.workStamps[0].location === 'office'
-            ? 'field'
-            : 'office'
-          : null;
+    const current = state.user.id;
+    if (workPending && v !== 'retry') return;
+    const location = v === 'arrive' ? root.querySelector('#work-location').value :
+      v === 'location' ? activeWork()?.location === 'office' ? 'field' : 'office' : null;
+    const pending = workPending || { owner:current,payload:{event:v,location},key:uid() };
     b.disabled = true;
+    const dialog = b.closest('dialog');
+    const buttons = b.closest('.work-clock')?.querySelectorAll('button') || [];
+    for (const control of buttons) control.disabled = true;
     try {
-      await save('workStamp', { event: v, location }, (b.key ??= uid()));
+      if (!demo) {
+        const fresh = await api('state');
+        if (fresh.user?.id !== pending.owner) throw Object.assign(Error('Die Sitzung ist abgelaufen. Bitte mit demselben Konto anmelden.'),{status:401});
+      }
+      try { await save('workStamp',pending.payload,pending.key); }
+      catch (error) {
+        if (error.uncertain) workPending = pending;
+        else if (![401,403].includes(error.status)) workPending = undefined;
+        throw error;
+      }
+      workPending = undefined;
+      dialog?.close();
       show();
     } catch (error) {
+      if (workPending) { dialog?.close(); notice = error.message; show(); }
+      else {
+        const holder = dialog || b.closest('section');
+        const message = holder?.querySelector('.work-action-error') || holder?.appendChild(document.createElement('p'));
+        if (message) {
+          message.className = 'error work-action-error';
+          message.setAttribute('role','alert');
+          message.textContent = error.message;
+        }
+      }
+    } finally {
       b.disabled = false;
-      const panel = b.closest('section');
-      const message =
-        panel.querySelector('.error') ||
-        panel.appendChild(document.createElement('p'));
-      message.className = 'error';
-      message.setAttribute('role', 'alert');
-      message.textContent = error.message;
+      for (const control of buttons) control.disabled = false;
     }
     return;
   }
@@ -2037,16 +2292,20 @@ async function handle(b) {
     const f = root.querySelector('#profile-look');
     if (f) {
       f.look.mode = mode;
+      f.dataset.dirty = '';
       paintLook(f);
     } else await saveLook({ ...look(), mode });
     return;
   }
   if (a === 'collapse') {
     slim = !slim;
-    b.closest('.layout').classList.toggle('slim', slim);
+    sidebarChoice = slim;
+    syncSidebar(b);
+    saveLayout();
     return;
   }
   if (a === 'resetDemo') {
+    if (!confirm('Alle lokalen Beispieldaten zurücksetzen?')) return;
     localStorage.removeItem('werkraum-demo-v1');
     await load();
     page = 'home';
@@ -2061,6 +2320,8 @@ async function handle(b) {
     if (demo) delete sessionStorage.werkraumDemoAccount;
     else await api('logout', {});
     state = { user: null };
+    workPending = undefined;
+    filter = {};
     page = 'home';
     return show();
   }
@@ -2078,7 +2339,8 @@ async function handle(b) {
     page = 'profile';
     notice = '';
     show();
-    window.scrollTo(0, 0);
+    if (v === 'appearance') root.querySelector('#profile-look h2')?.scrollIntoView();
+    else window.scrollTo(0, 0);
     return;
   }
   if (
@@ -2092,20 +2354,27 @@ async function handle(b) {
   )
     return editLook(a, b);
   if (a === 'nav') {
-    if (v === 'week') weekMonday = undefined;
     if (vehicleSectionScope && v === 'trip')
       filter = { ...filter, vehicle: '' };
     vehicleSectionScope = undefined;
+    fleetStatus = '';
+    damageStatus = '';
+    materialShortages = false;
+    tripPage = 0;
     page = v;
     query = '';
     notice = '';
     show();
+    root.querySelector('h1')?.focus({ preventScroll: true });
     window.scrollTo(0, 0);
     return;
   }
   if (a === 'vehicleSection') {
     const vehicle = b.closest('[data-vehicle]').dataset.vehicle;
     vehicleSectionScope = vehicle || undefined;
+    damageStatus = '';
+    materialShortages = false;
+    tripPage = 0;
     if (v === 'trip') filter = { ...filter, vehicle };
     if (v === 'bus' && vehicle) selected = vehicle;
     page = v === 'bus' && vehicle ? 'vehicle' : v;
@@ -2113,10 +2382,6 @@ async function handle(b) {
     show();
     window.scrollTo(0, 0);
     return;
-  }
-  if (a === 'weekStep') {
-    weekMonday = v === 'current' ? undefined : offsetDay(weekMonday, Number(v));
-    return weekPage();
   }
   if (a === 'tab') {
     tab = v;
@@ -2140,6 +2405,7 @@ async function handle(b) {
   }
   if (a === 'search') {
     page = 'bus';
+    fleetStatus = '';
     notice = '';
     show();
     root.querySelector('#plate-search').focus();
@@ -2159,9 +2425,10 @@ async function handle(b) {
     return;
   }
   if (a === 'addItem') {
-    root
-      .querySelector('#inventory')
-      .append(root.querySelector('#item-template').content.cloneNode(true));
+    const item = root.querySelector('#item-template').content.firstElementChild.cloneNode(true);
+    if (vehicleWizard?.form.isConnected) item.dataset.step = 'new:' + uid();
+    root.querySelector('#inventory').append(item);
+    if (vehicleWizard?.form.isConnected) vehicleWizard.add(item);
     return;
   }
   if (a === 'csv') return csv();
@@ -2204,6 +2471,7 @@ async function handle(b) {
     return;
   }
   if (['closeDamage', 'removeLogo', 'copyMaterial'].includes(a)) {
+    if (a === 'removeLogo' && !confirm('Firmenlogo entfernen?')) return;
     b.disabled = true;
     b.key ??= uid();
     try {
@@ -2225,6 +2493,8 @@ async function handle(b) {
   window.scrollTo(0, 0);
 }
 root.addEventListener('click', (e) => {
+  const profile = root.querySelector('.sidebar-profile[open]');
+  if (profile && !profile.contains(e.target)) profile.open = false;
   const b = e.target.closest('[data-act]');
   if (!b) return;
   handle(b).catch((err) => {
@@ -2235,14 +2505,24 @@ root.addEventListener('click', (e) => {
   });
 });
 root.addEventListener('submit', (e) => {
+  if (e.target.dataset.workForm) return workArea.submit(e);
   if (e.target.id === 'filters') {
     e.preventDefault();
-    filter = obj(new FormData(e.target));
+    const next = obj(new FormData(e.target));
+    if (next.from && next.to && next.from > next.to) {
+      e.target.querySelector('.error').textContent = 'Das Enddatum liegt vor dem Startdatum.';
+      e.target.elements.to.focus();
+      return;
+    }
+    filter = next;
+    tripPage = 0;
     if (page === 'trip') vehicleSectionScope = filter.vehicle || undefined;
     show();
   }
 });
 root.addEventListener('input', (e) => {
+  const draft = e.target.closest('form[data-save]:not(#login-form), form[data-work-form=correction], form[data-work-form=review], form[data-work-form=model], form[data-work-form=rules], form[data-work-form=autoPause]');
+  if (draft) draft.dataset.dirty = '';
   profileInput(e.target);
   const inventory = e.target.closest('.inventory-row');
   if (inventory) updateInventoryDelta(inventory);
@@ -2268,41 +2548,118 @@ root.addEventListener('input', (e) => {
 });
 root.addEventListener('change', async (e) => {
   const x = e.target;
+  if (x.id === 'fleet-status') {
+    fleetStatus = x.value;
+    root.querySelector('#vehicle-results').innerHTML = vehicleRows();
+  }
+  if (['damage-status', 'damage-vehicle', 'trip-sort'].includes(x.id)) {
+    if (x.id === 'damage-status') damageStatus = x.value;
+    if (x.id === 'damage-vehicle') vehicleSectionScope = x.value || undefined;
+    if (x.id === 'trip-sort') {
+      tripSort = x.value;
+      tripPage = 0;
+    }
+    show();
+    root.querySelector('#' + x.id)?.focus({ preventScroll: true });
+  }
   if (x.closest('#profile-look') && x.dataset.color) profileInput(x);
   if (x.id === 'role') {
-    sessionStorage.werkraumDemoAccount = x.value;
-    await load();
-    page = 'home';
-    notice = '';
-    show();
+    const requested = x.value;
+    const changeAccount = async () => {
+      vehicleWizard = undefined;
+      sessionStorage.werkraumDemoAccount = requested;
+      await load();
+      filter = {};
+      page = 'home';
+      notice = '';
+      show();
+    };
+    if (vehicleWizard?.form.isConnected) {
+      x.value = role;
+      vehicleWizard.requestLeave(changeAccount);
+      return;
+    }
+    if (root.querySelector('form[data-dirty]') && !confirm('Ungespeicherte Eingaben verwerfen?')) {
+      x.value = role;
+      return;
+    }
+    await changeAccount();
   }
-  if (x.name === 'material')
-    root.querySelector('#changes').hidden = x.value !== 'change';
+  if (x.name === 'material') x.form.elements.km.dispatchEvent(new Event('input', { bubbles: true }));
   if (x.type === 'file' && x.files[0]) {
+    const draft = x.closest('form[data-save]');
+    if (draft) draft.dataset.dirty = '';
     const n = x.closest('[data-photo]');
     n.file = x.files[0];
     n.key = null;
     upload(n);
   }
 });
+document.addEventListener('keydown', (event) => {
+  const profile = root.querySelector('.sidebar-profile[open]');
+  if (event.key === 'Escape' && profile) {
+    profile.open = false;
+    profile.querySelector('summary').focus();
+  }
+});
+window.addEventListener('beforeunload', (event) => {
+  if (root.querySelector('form[data-dirty]')) {
+    event.preventDefault();
+    event.returnValue = '';
+  }
+});
+if (window.visualViewport) {
+  const viewport = window.visualViewport;
+  const textEditor = (node) => node?.matches('input:not([type=file]):not([type=checkbox]):not([type=radio]),textarea');
+  let openHeight = window.innerHeight, openWidth = window.innerWidth;
+  viewport.addEventListener('resize', () => {
+    const focused = document.activeElement;
+    const editing = textEditor(focused);
+    if (!editing || openWidth !== window.innerWidth) {
+      openHeight = window.innerHeight;
+      openWidth = window.innerWidth;
+    }
+    const keyboard = editing && viewport.scale === 1 &&
+      Math.max(openHeight, window.innerHeight) - viewport.height > 130;
+    document.body.classList.toggle('keyboard-open', keyboard);
+    if (keyboard && focused.getBoundingClientRect().bottom > viewport.offsetTop + viewport.height - 16)
+      focused.scrollIntoView({ block: 'center' });
+  });
+  document.addEventListener('focusout', () => queueMicrotask(() => {
+    if (!textEditor(document.activeElement)) document.body.classList.remove('keyboard-open');
+  }));
+}
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
     stop();
     clearTimeout(workRefresh);
+    clearTimeout(clockTimer);
     return;
   }
-  if (state?.user && page === 'home' && !root.querySelector('form[data-save]'))
+  const live = () => root.querySelector('.work-clock') && !root.querySelector('form[data-save],dialog[open]');
+  if (state?.user && live())
     load()
       .then(() => {
-        if (page === 'home' && !root.querySelector('form[data-save]')) show();
+        if (live()) show();
       })
-      .catch(() => {});
+      .catch(() => { clockUnavailable = true; paintDashboardClock(); refreshWorkClock(); });
+});
+const workArea = createWorkArea({
+  root,shell,panel,p,row,btn,field,input,table,esc,when,badge,
+  state:() => state,demo:() => demo,api,save,clock:workClock,
+  startClock() { paintDashboardClock(); refreshWorkClock(); },
 });
 applyLook();
+sidebarBreakpoint.addEventListener('change', ({ matches }) => {
+  const button = root.querySelector('[data-act="collapse"]');
+  if (!button || sidebarChoice !== undefined) return;
+  slim = matches;
+  syncSidebar(button);
+});
 matchMedia('(prefers-color-scheme:dark)').addEventListener('change', () => {
   const f = root.querySelector('#profile-look');
   if (f) paintLook(f);
-  else applyLook(look());
+  else applyLook(state?.user ? look() : { ...defaultLook, mode: loginMode });
 });
 try {
   config = await api('config');
@@ -2314,7 +2671,7 @@ try {
     navigator.serviceWorker.register('/sw.js').catch(() => {});
 } catch (e) {
   root.innerHTML =
-    '<main class="panel login"><h1>Werkraum Fahrtenbuch</h1><p class="error">' +
+    '<main class="panel login"><h1>Zeiterfassung</h1><p class="error">' +
     esc(e.message) +
     '</p><a class="button" href="/">Erneut laden</a></main>';
 }
@@ -2367,7 +2724,7 @@ function profilePage() {
         fields +
         row(
           btn('Farben dieses Modus zurücksetzen', 'resetColors', '', 'small') +
-            btn('Palette löschen', 'removePalette', '', 'small'),
+            btn('Palette löschen', 'removePalette', '', 'small danger'),
         ),
     ) +
     '<p class="error" role="alert"></p>' +
@@ -2382,11 +2739,13 @@ function profilePage() {
     'Dein Konto und dein persönliches Erscheinungsbild.',
     panel(
       'Mein Konto',
-      '<div class="profile-account"><div class="profile-identity"><strong>' +
+      '<div class="profile-account"><div class="profile-user">' +
+        avatar(state.user.name) +
+        '<div class="profile-identity"><strong>' +
         esc(state.user.name) +
         '</strong>' +
-        p(admin() ? 'Admin' : 'Mitarbeiter/in') +
-        '</div><div class="row profile-actions">' +
+        p(roleLabel(state.user.role)) +
+        '</div></div><div class="row profile-actions">' +
         btn('Passwort ändern', 'setPassword') +
         btn('Abmelden', 'logout', '', '', 'exit') +
         '</div></div>',
@@ -2507,6 +2866,8 @@ function ownPalette(f) {
 function editLook(action, control) {
   const f = control.closest('form'),
     draft = f.look;
+  if (action === 'removePalette' && !confirm('Eigene Palette löschen?')) return;
+  f.dataset.dirty = '';
   if (action === 'profileMode') draft.mode = control.dataset.val;
   if (action === 'choosePalette') draft.palette = control.dataset.val;
   if (action === 'newPalette') {
@@ -2593,6 +2954,7 @@ function showOdometerComparison(field) {
   const entered = Number(field.value),
     compared = field.value !== '' && limit != null && entered !== limit;
   panel.hidden = !compared || (isReturn && entered >= limit);
+  f.elements.reason.required = compared && !isReturn && entered > limit;
   panel.querySelector('#odo-comparison').textContent = !compared
     ? ''
     : km(entered) +

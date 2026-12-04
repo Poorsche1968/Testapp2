@@ -703,5 +703,84 @@ test(
       [],
     );
     assert.equal((await newClient.get('work/week?day=2026-02-30')).status, 400);
+
+    const employeeId = success(await jan.get('state')).user.id;
+    const workHistoryQuery = 'from=2024-06-03&to=2024-06-05';
+    await db.query(
+      "INSERT INTO work_stamps(account,event,location,stamped_at) VALUES ($1,'arrive','office','2024-06-03T07:00Z'),($1,'leave','office','2024-06-03T11:00Z')",
+      [employeeId],
+    );
+    assert.equal((await jan.get('work/admin')).status,403);
+    assert.equal((await client('').get('work/report?' + workHistoryQuery)).status,401);
+    assert.equal((await newClient.get('work/report?' + workHistoryQuery + '&accounts=' + employeeId)).status,403);
+    assert.equal((await newClient.get('work/export.csv?' + workHistoryQuery + '&team=1')).status,403);
+    assert.equal((await jan.act('workModel',{account:employeeId})).status,403);
+    success(await admin.act('workModel',{account:employeeId,validFrom:'2024-06-01',
+      name:'Teilzeit',minutes:[240,240,240,0,0,0,0],reason:'Befristetes Modell'}));
+    success(await admin.act('workModel',{account:employeeId,validFrom:'2024-06-05',
+      name:'Neue Teilzeit',minutes:[180,180,180,0,0,0,0],reason:'Neues Modell'}));
+    success(await admin.act('workRules',{longMinutes:180,pauseAfterMinutes:180,minPauseMinutes:15,reason:'Interne Hinweise'}));
+    success(await admin.act('workAdminPause',{account:employeeId,enabled:true,afterMinutes:360,durationMinutes:30,reason:'Konfiguration'}));
+    const beforeCorrection = success(await jan.get('work/report?' + workHistoryQuery)).people[0];
+    assert.equal(beforeCorrection.days[0].balance,0);
+    assert.equal(beforeCorrection.days[1].balance,null);
+    assert.equal(beforeCorrection.days[2].target,180*60000);
+    assert.equal(beforeCorrection.days[0].warnings.length,2);
+    const workClockOut = beforeCorrection.days[0].stamps.find((workRequest) => workRequest.event === 'leave');
+    const workEdit = {account:employeeId,day:'2024-06-03',stamp:workClockOut.id,
+      proposedAt:'2024-06-03T11:30:00Z',reason:'Arbeitsende korrigieren'};
+    assert.equal((await newClient.act('workCorrection',workEdit)).status,403);
+    success(await jan.act('workCorrection',workEdit));
+    const workRequest = success(await jan.get('work/report?' + workHistoryQuery)).people[0].corrections[0];
+    assert.equal(workRequest.status,'open');
+    assert.equal((await jan.act('workReview',{id:workRequest.id,status:'approved'})).status,403);
+    const workReviewRace = await Promise.all([
+      admin.act('workReview',{id:workRequest.id,status:'approved'}),
+      admin.act('workReview',{id:workRequest.id,status:'approved'}),
+    ]);
+    assert.deepEqual(workReviewRace.map((result) => result.status).sort(),[200,409]);
+    const afterCorrection = success(await jan.get('work/report?' + workHistoryQuery)).people[0];
+    assert.equal(afterCorrection.days[0].balance,30*60000);
+    assert.equal(afterCorrection.days[0].stamps.at(-1).correctionId,workRequest.id);
+    const originalWorkStamp = (await db.query('SELECT stamped_at FROM work_stamps WHERE id=$1',[workClockOut.id])).rows[0];
+    assert.equal(originalWorkStamp.stamped_at.toISOString(),'2024-06-03T11:00:00.000Z');
+    success(await jan.act('workCorrection',{account:employeeId,day:'2024-06-03',event:'arrive',location:'office',
+      proposedAt:'2024-06-03T08:00:00Z',reason:'Nicht plausible zweite Ankunft'}));
+    const invalidWorkRequest = success(await jan.get('work/report?' + workHistoryQuery)).people[0].corrections[0];
+    assert.equal((await admin.act('workReview',{id:invalidWorkRequest.id,status:'approved'})).status,409);
+    success(await admin.act('workReview',{id:invalidWorkRequest.id,status:'rejected',decision:'Reihenfolge'}));
+    assert.equal(success(await jan.get('work/report?' + workHistoryQuery)).people[0].corrections[0].status,'rejected');
+    await db.query("INSERT INTO work_stamps(account,event,location,stamped_at) VALUES($1,'arrive','field','2024-06-05T07:00Z')",[employeeId]);
+    success(await jan.act('workCorrection',{day:'2024-06-05',event:'leave',location:'office',
+      proposedAt:'2024-06-05T10:00:00Z',reason:'Fehlendes Gehen nachtragen'}));
+    const addedWorkRequest = success(await jan.get('work/report?' + workHistoryQuery)).people[0].corrections[0];
+    success(await admin.act('workReview',{id:addedWorkRequest.id,status:'approved'}));
+    const restoredWorkDay = success(await jan.get('work/report?' + workHistoryQuery)).people[0].days[2];
+    assert.equal(restoredWorkDay.balance,0);
+    assert.equal(restoredWorkDay.stamps.at(-1).location,'field');
+    assert.ok(success(await admin.get('work/admin')).audits.some((audit) => audit.correction === workRequest.id));
+    const workCsvOutput = success(await jan.get('work/export.csv?' + workHistoryQuery)).toString('utf8');
+    assert.match(workCsvOutput,/03\.06\.2024/);
+    assert.match(workCsvOutput,/Genehmigt/);
+    await stop();
+    await start();
+    assert.equal(success(await jan.get('work/report?' + workHistoryQuery)).people[0].days[0].balance,30*60000);
+
+    await db.query('BEGIN');
+    try {
+      await db.query('CREATE SCHEMA phase4_legacy_fixture');
+      await db.query('SET LOCAL search_path=phase4_legacy_fixture');
+      await db.query('CREATE TABLE accounts (id uuid PRIMARY KEY)');
+      const migration = (name) => readFile(new URL('../migrations/' + name + '.sql',import.meta.url),'utf8');
+      for (const name of ['007_work_stamps','008_auto_pause','009_work_week_index'])
+        await db.query(await migration(name));
+      await db.query('INSERT INTO accounts VALUES ($1)',[employeeId]);
+      await db.query("INSERT INTO work_stamps(account,event,location,stamped_at) VALUES($1,'arrive','office','2024-06-03T07:00Z')",[employeeId]);
+      await db.query(await migration('010_work_management'));
+      const [legacy] = (await db.query('SELECT event,stamped_at,correction_id FROM effective_work_stamps')).rows;
+      assert.equal(legacy.event,'arrive');
+      assert.equal(legacy.stamped_at.toISOString(),'2024-06-03T07:00:00.000Z');
+      assert.equal(legacy.correction_id,null);
+    } finally { await db.query('ROLLBACK'); }
   },
 );

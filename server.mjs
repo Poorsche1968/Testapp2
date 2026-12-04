@@ -28,6 +28,8 @@ import { state, readableFile } from './lib/read.mjs';
 import { mutate } from './lib/actions.mjs';
 import { reconcileDuePause, sweepDuePauses } from './lib/work-pause.mjs';
 import { readWorkWeek } from './lib/work-week.mjs';
+import { readWorkAdmin, readWorkReport } from './lib/work-management.mjs';
+import { workCSV } from './public/work-report.js';
 
 const publicDir = new URL('./public/', import.meta.url),
   staticFiles = new Map([
@@ -35,12 +37,17 @@ const publicDir = new URL('./public/', import.meta.url),
     ['/style.css', ['style.css', 'text/css']],
     ['/app.js', ['app.js', 'text/javascript']],
     ['/appearance.js', ['appearance.js', 'text/javascript']],
+    ['/desktop.js', ['desktop.js', 'text/javascript']],
+    ['/wizard.js', ['wizard.js', 'text/javascript']],
     ['/clock.js', ['clock.js', 'text/javascript']],
     ['/week.js', ['week.js', 'text/javascript']],
+    ['/work-report.js', ['work-report.js', 'text/javascript']],
+    ['/work-area.js', ['work-area.js', 'text/javascript']],
     ['/sample.js', ['sample.js', 'text/javascript']],
     ['/demo-qr.js', ['demo-qr.js', 'text/javascript']],
     ['/example.png', ['example.png', 'image/png']],
     ['/icon-192.png', ['icon-192.png', 'image/png']],
+    ['/icon.svg', ['icon.svg', 'image/svg+xml']],
     ['/icon-512.png', ['icon-512.png', 'image/png']],
     [
       '/manifest.webmanifest',
@@ -362,6 +369,19 @@ async function route(req, res) {
     return json(res, await state(account));
   }
   ensure(account, 'Bitte erneut anmelden.', 401);
+  if (get && path === '/api/work/admin') return json(res, await readWorkAdmin(account));
+  if (get && ['/api/work/report', '/api/work/export.csv'].includes(path)) {
+    await reconcileDuePause(account.id);
+    const params = url.searchParams;
+    const result = await readWorkReport(account, params.get('from'), params.get('to'),
+      params.get('accounts'), params.get('team') === '1');
+    if (path === '/api/work/report') return json(res, result);
+    res.writeHead(200, {
+      'Content-Type': 'text/csv; charset=utf-8',
+      'Content-Disposition': 'attachment; filename="arbeitszeiten.csv"',
+    });
+    return res.end(req.method === 'HEAD' ? undefined : workCSV(result));
+  }
   if (get && path === '/api/work/week') {
     await reconcileDuePause(account.id);
     return json(
@@ -469,5 +489,5 @@ server.requestTimeout = 60000;
 server.listen(
   Number(config.INTERNAL_PORT || 8080),
   config.APP_BIND || '0.0.0.0',
-  () => console.log('Werkraum bereit: ' + base.origin),
+  () => console.log('Zeiterfassung bereit: ' + base.origin),
 );
