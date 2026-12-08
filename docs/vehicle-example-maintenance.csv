@@ -1,0 +1,4 @@
+﻿"Fahrzeug";"Kennzeichen";"Kategorie";"Beschreibung";"Fälligkeitsdatum";"Fällig bei (km)";"Status";"Durchgeführt am";"Werkstatt";"Kosten (EUR)"
+"Bus 03";"GÖ-DE 980";"Hauptuntersuchung (HU/TÜV)";"HU-Termin laut Prüfbericht hinterlegt.";"20.12.2026";"";"Bald fällig";"";"";""
+"Bus 07";"GÖ-DE 1980";"Inspektion";"Inspektion nach Kilometerstand.";"";"40.000";"Geplant";"";"";""
+"Bus 03";"GÖ-DE 980";"Fahrzeugreparatur";"Beispiel: dokumentierte Nachkontrolle überfällig.";"20.11.2026";"";"Überfällig";"";"";""
