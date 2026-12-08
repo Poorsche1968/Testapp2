@@ -23,7 +23,7 @@ export function workInstant(input, second = false) {
   if (second && candidates.length < 2) throw Error('Diese Ortszeit kommt nur einmal vor.');
   return new Date(candidates[second ? 1 : 0]).toISOString();
 }
-const workMetricKeys = ['working', 'manualPause', 'automaticPause', 'gross', 'settledTarget', 'closedWorking'];
+const workMetricKeys = ['working', 'manualPause', 'automaticPause', 'gross', 'settledTarget', 'closedWorking', 'qualifyingPause'];
 export function summarizeWork(days) {
   const sum = Object.fromEntries(workMetricKeys.map((key) =>
     [key, days.reduce((total, day) => total + (day[key] || 0), 0)]));
@@ -69,8 +69,8 @@ export function projectWorkLive(snapshot, elapsed, dueAt, wholeShift = false) {
   const source = wholeShift && snapshot.live.shift ? snapshot.live.shift : snapshot.day;
   for (const key of ['working','gross','manualPause','automaticPause']) duration[key] = source[key];
   const last = snapshot.live.last, status = workStatus(last);
-  const due = dueAt ? Date.parse(dueAt) : Infinity;
-  const estimate = Math.min(confirmed + Math.min(90000,Math.max(0,elapsed)),due);
+  // Planned pauses are reminders and never cap confirmed work-time display.
+  const estimate = confirmed + Math.min(90000,Math.max(0,elapsed));
   const extension = Math.max(0,Math.min(estimate,wholeShift ? Infinity : snapshot.dayEnd) - confirmed);
   if (status !== 'out') duration.gross += extension;
   if (status === 'working') duration.working += extension;
@@ -92,12 +92,13 @@ export function calculateWork(period, data) {
     const weekday = (utcDay(day).getUTCDay() + 6) % 7;
     return {
       day, working: 0, gross: 0, manualPause: 0, automaticPause: 0, closedWorking: 0,
+      qualifyingPause:0,maxContinuousWork:0,pauseSegments:[],shortRest:false,
       stamps: [], locations: [], start: null, end: null,
       target: activeModel ? activeModel.minutes[weekday] * 60000 : null,
       model: activeModel?.name || null,
     };
   });
-  let previous = data.before || null, index = 0;
+  let previous = data.before || null, index = 0, continuousWork = 0;
   const carry = workStatus(previous) !== 'out';
   if (carry && end > cursor) days[0].start = new Date(cursor).toISOString();
   const notePlace = (day, place) => {
@@ -115,6 +116,10 @@ export function calculateWork(period, data) {
         day.start ||= new Date(cursor).toISOString();
         day.end = new Date(stop).toISOString();
       }
+      if(status==='working'){
+        continuousWork+=span;
+        day.maxContinuousWork=Math.max(day.maxContinuousWork,continuousWork);
+      }else continuousWork=0;
       cursor = stop;
       if (cursor === period.limits[index + 1]) index++;
     }
@@ -125,6 +130,13 @@ export function calculateWork(period, data) {
     integrate(at);
     const day = days[index];
     day.stamps.push({ ...stamp, previousLocation: stamp.event === 'location' ? previous?.location : null });
+    if(stamp.event==='arrive'&&previous?.event==='leave'&&at-Date.parse(previous.at)<(rules.restMinutes||660)*60000)
+      day.shortRest=true;
+    if(stamp.event==='resume'&&previous?.event==='pause'&&!previous.automatic){
+      const pauseDay=days[period.keys.indexOf(localDay(previous.at))];
+      const minutes=Math.max(0,(at-Date.parse(previous.at))/60000);
+      if(pauseDay){pauseDay.pauseSegments.push(minutes);if(minutes>=(rules.pauseSegmentMinutes||15))pauseDay.qualifyingPause+=minutes*60000;}
+    }
     try {
       if (workTransition(previous,stamp.event,stamp.location) !== stamp.location) throw Error('Arbeitsort');
     } catch {
@@ -137,6 +149,11 @@ export function calculateWork(period, data) {
     previous = stamp;
   }
   integrate(end);
+  if(workStatus(previous)==='paused'&&previous?.event==='pause'&&!previous.automatic){
+    const pauseDay=days[period.keys.indexOf(localDay(previous.at))];
+    const minutes=Math.max(0,(end-Date.parse(previous.at))/60000);
+    if(pauseDay){pauseDay.pauseSegments.push(minutes);if(minutes>=(rules.pauseSegmentMinutes||15))pauseDay.qualifyingPause+=minutes*60000;}
+  }
   const open = data.live?.start ? Date.parse(data.live.start) : null;
   for (const [i, day] of days.entries()) {
     const hasData = day.stamps.length > 0 || day.gross > 0;
@@ -153,6 +170,16 @@ export function calculateWork(period, data) {
     day.closedWorking = day.status === 'complete' ? day.working : 0;
     day.warnings = [];
     if (day.invalid) day.warnings.push('Die Ereignisfolge ist unvollständig oder widersprüchlich. Bitte prüfen.');
+    const regular=(rules.regularMinutes||480)*60000, maximum=(rules.maximumMinutes||600)*60000;
+    if(day.working>regular) day.warnings.push('Mehr als acht Stunden Arbeitszeit: Der gesetzliche Ausgleichszeitraum muss geprüft werden.');
+    if(day.working>maximum) day.warnings.push('Die konfigurierte tägliche Höchstarbeitszeit wurde überschritten.');
+    const requiredPause=day.working>9*3600000?(rules.pauseOverNineMinutes??45)*60000:
+      day.working>6*3600000?(rules.pauseOverSixMinutes??30)*60000:0;
+    if(requiredPause&&day.qualifyingPause<requiredPause)
+      day.warnings.push(`Erforderliche Ruhepause noch nicht vollständig als tatsächlich genommene Pausen von mindestens ${rules.pauseSegmentMinutes||15} Minuten erfasst.`);
+    if(day.maxContinuousWork>(rules.continuousWorkMinutes||360)*60000)
+      day.warnings.push('Mehr als sechs Stunden ununterbrochene Arbeit ohne erfasste Ruhepause.');
+    if(day.shortRest)day.warnings.push('Zwischen zwei Arbeitseinsätzen liegen weniger als elf Stunden Ruhezeit.');
     if (rules.longMinutes && day.working >= rules.longMinutes * 60000)
       day.warnings.push('Konfigurierte Arbeitszeitgrenze erreicht.');
     if (day.status === 'complete' && rules.pauseAfterMinutes && day.gross >= rules.pauseAfterMinutes * 60000 &&
@@ -189,3 +216,42 @@ export const workDayLabels = {
   missing: 'Eintrag fehlt', future: 'Zukünftig', free: 'Sollfrei', empty: 'Keine Einträge',
 };
 export const workReviewLabels = { open: 'Offen', approved: 'Genehmigt', rejected: 'Abgelehnt' };
+
+const csvField=(value)=>{
+  let text=String(value??'');
+  if(/^[\s\uFEFF]*[=+@-]/.test(text)||/^[\t\r\n]/.test(text))text="'"+text;
+  return '"'+text.replaceAll('"','""')+'"';
+};
+const decimalHours=new Intl.NumberFormat('de-DE',{minimumFractionDigits:2,maximumFractionDigits:2,useGrouping:false});
+const csvDate=(day)=>day?day.split('-').reverse().join('.') : '';
+const csvTime=(value)=>value?new Intl.DateTimeFormat('de-DE',{hour:'2-digit',minute:'2-digit',timeZone:'Europe/Berlin'}).format(new Date(value)):'';
+
+export function workTimeCSV(report){
+  const rows=[['Mitarbeiter-ID','Mitarbeitername','Datum','Wochentag','Arbeitsbeginn','Arbeitsende','Pausenzeit (Minuten)',
+    'Nettoarbeitszeit (Minuten)','Nettoarbeitszeit (Dezimalstunden)','Soll-Arbeitszeit (Minuten)','Stundensaldo (Minuten)',
+    'Zugeordnete Tätigkeitszeit (Minuten)','Nicht zugeordnete Arbeitszeit (Minuten)','Status','Korrekturhinweis'],
+    ...report.people.flatMap((person)=>person.days.map((day)=>{
+      const hasRecords=day.hasRecords??(day.working>0||day.gross>0||day.start||day.end||day.status==='complete');
+      return [
+      person.id,person.name,csvDate(day.day),new Intl.DateTimeFormat('de-DE',{weekday:'long',timeZone:'UTC'}).format(utcDay(day.day)),
+      csvTime(day.start),csvTime(day.end),hasRecords?Math.floor((day.manualPause||0)/60000):'',
+      hasRecords?Math.floor((day.working||0)/60000):'',hasRecords?decimalHours.format((day.working||0)/3600000):'',
+      day.target==null?'':Math.floor(day.target/60000),day.balance==null?'':Math.trunc(day.balance/60000),
+      day.assignedMinutes??0,hasRecords?day.unassignedMinutes??'':'',
+      day.overAssignedMinutes?'Überzuordnung: '+day.overAssignedMinutes+' Min.':workDayLabels[day.status],
+      person.corrections.filter((item)=>item.day===day.day).map((item)=>workReviewLabels[item.status]+' · '+item.reason).join(' | '),
+      ];
+    }))];
+  return '\uFEFF'+rows.map((row)=>row.map(csvField).join(';')).join('\r\n');
+}
+
+export function workActivityCSV(report){
+  const rows=[['Mitarbeiter-ID','Mitarbeitername','Datum','Auftragsnummer','Arbeitsauftrag','Tätigkeitsbeschreibung',
+    'Zeitaufwand (Minuten)','Zeitaufwand (Dezimalstunden)','Erstellungszeitpunkt','Letzte Änderung'],
+    ...report.people.flatMap((person)=>(person.activities||[]).map((item)=>[
+      person.id,person.name,csvDate(item.day),item.jobNumber||'',item.jobLabel,item.description,item.minutes,
+      decimalHours.format(item.minutes/60),item.createdAt?new Intl.DateTimeFormat('de-DE',{dateStyle:'short',timeStyle:'short',timeZone:'Europe/Berlin'}).format(new Date(item.createdAt)):'',
+      item.updatedAt?new Intl.DateTimeFormat('de-DE',{dateStyle:'short',timeStyle:'short',timeZone:'Europe/Berlin'}).format(new Date(item.updatedAt)):'',
+    ]))];
+  return '\uFEFF'+rows.map((row)=>row.map(csvField).join(';')).join('\r\n');
+}
