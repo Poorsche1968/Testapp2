@@ -1,7 +1,8 @@
 import { workLabels, workPlaces, workStatus, workTransition } from './clock.js';
-import { activeShiftTotals, calculateWork, summarizeWork, workCSV, workDay, workDayLabels, workInstant, workPeriod, workReviewLabels, workYear } from './work-report.js';
+import { activeShiftTotals, calculateWork, summarizeWork, workActivityCSV, workDay, workDayLabels, workInstant, workPeriod, workReviewLabels, workTimeCSV, workYear } from './work-report.js';
 import { offsetDay, weekRange } from './week.js';
 import { dateInput } from './sample.js';
+import { browserWorkPdf } from './work-pdf.js';
 
 const demoWorkStampId = (record) => record.id || [record.account,record.event,record.at].join(':');
 function demoWorkEvents(source, account) {
@@ -17,14 +18,28 @@ export function demoWorkReport(source, from, to, ids, team) {
   const own = source.user.id;
   if (source.user.role !== 'admin' && (team || ids.some((id) => id !== own))) throw Error('Nur eigene Arbeitszeiten sind verfügbar.');
   const people = source.users.filter((person) => team && !ids.length || (ids.length ? ids.includes(person.id) : person.id === own));
-  return { now, from, to, rules, people: people.map((person) => {
+  return { now, from, to, rules, companyName:source.companyName||'Musterunternehmen GmbH', people: people.map((person) => {
     const events = demoWorkEvents(source,person.id), last = events.at(-1);
     const live = { last, start: workStatus(last) === 'out' ? null : events.findLast((stamp) => stamp.event === 'arrive')?.at };
     if (live.start) live.shift = activeShiftTotals(events.filter((event) => event.at >= live.start),now);
     const models = (source.workModels || []).filter((model) => model.account === person.id);
     const corrections = (source.workCorrections || []).filter((item) => item.account === person.id && item.day >= from && item.day <= to);
     const data = { now, live, models, rules, before: events.findLast((stamp) => Date.parse(stamp.at) < period.limits[0]), stamps: events };
-    return { id:person.id,name:person.name,disabled:person.disabled,live,models,corrections,...calculateWork(period,data) };
+    const result=calculateWork(period,data), activities=(source.workActivities||[]).filter((item)=>item.account===person.id&&item.day>=from&&item.day<=to&&!item.deletedAt)
+      .map((item)=>{const job=(source.workOrders||[]).find((candidate)=>candidate.id===item.job);
+        return {...item,jobNumber:job?.number||'',jobLabel:job?job.number+' · '+job.name:'Sonstige Tätigkeit'};});
+    const dayMap=Map.groupBy(activities,(item)=>item.day);
+    for(const item of result.days){
+      item.activities=dayMap.get(item.day)||[];item.assignedMinutes=item.activities.reduce((sum,x)=>sum+x.minutes,0);
+      item.availableMinutes=Math.floor(item.working/60000)-item.assignedMinutes;item.overAssignedMinutes=Math.max(0,-item.availableMinutes);
+      item.unassignedMinutes=Math.max(0,item.availableMinutes);
+      item.periodLocked=(source.workPeriods||[]).some((lock)=>lock.account===person.id&&lock.period===item.day.slice(0,7)&&lock.locked);
+    }
+    return { id:person.id,name:person.name,disabled:person.disabled,live,models,corrections,activities,
+      locks:(source.workPeriods||[]).filter((lock)=>lock.account===person.id),...result,
+      total:{...result.total,assignedMinutes:activities.reduce((sum,x)=>sum+x.minutes,0),
+        availableMinutes:result.days.reduce((sum,x)=>sum+Math.max(0,x.availableMinutes),0),
+        overAssignedMinutes:result.days.reduce((sum,x)=>sum+x.overAssignedMinutes,0)}};
   }) };
 }
 export function demoWorkToday(source) {
@@ -34,7 +49,7 @@ export function demoWorkToday(source) {
 }
 export function demoWorkChange(source, action, payload) {
   const actor = source.user;
-  if (action !== 'workCorrection' && actor.role !== 'admin') throw Error('Diese Funktion ist dem Büro vorbehalten.');
+  if (!['workCorrection','workActivity','workActivityDelete'].includes(action) && actor.role !== 'admin') throw Error('Diese Funktion ist dem Büro vorbehalten.');
   let audit;
   const corrections = source.workCorrections ||= [];
   if (action === 'workCorrection') {
@@ -88,7 +103,14 @@ export function demoWorkChange(source, action, payload) {
   } else if (action === 'workRules') {
     const { longMinutes,pauseAfterMinutes,minPauseMinutes,reason } = payload;
     if ((pauseAfterMinutes == null) !== (minPauseMinutes == null)) throw Error('Beide Werte für den Pausenhinweis eingeben.');
-    const rules = { longMinutes,pauseAfterMinutes,minPauseMinutes };
+    const rules = { ...source.workRules,longMinutes,pauseAfterMinutes,minPauseMinutes,
+      regularMinutes:payload.regularMinutes??source.workRules?.regularMinutes??480,
+      maximumMinutes:payload.maximumMinutes??source.workRules?.maximumMinutes??600,
+      pauseOverSixMinutes:payload.pauseOverSixMinutes??source.workRules?.pauseOverSixMinutes??30,
+      pauseOverNineMinutes:payload.pauseOverNineMinutes??source.workRules?.pauseOverNineMinutes??45,
+      pauseSegmentMinutes:payload.pauseSegmentMinutes??source.workRules?.pauseSegmentMinutes??15,
+      continuousWorkMinutes:payload.continuousWorkMinutes??source.workRules?.continuousWorkMinutes??360,
+      restMinutes:payload.restMinutes??source.workRules?.restMinutes??660 };
     audit = {kind:'rules',oldValue:source.workRules,newValue:rules,reason};
     source.workRules = rules;
   } else if (action === 'workAdminPause') {
@@ -97,6 +119,66 @@ export function demoWorkChange(source, action, payload) {
     (source.pauseSettings ||= {})[payload.account] = next;
     if (!next.enabled && source.pausePlans?.[payload.account]?.phase === 'waiting') delete source.pausePlans[payload.account];
     audit = {kind:'pause',account:payload.account,oldValue:old,newValue:next,reason:payload.reason};
+  } else if(action==='workActivity'){
+    const account=payload.account||actor.id;
+    if(account!==actor.id&&actor.role!=='admin')throw Error('Nur eigene Tätigkeiten dürfen bearbeitet werden.');
+    const day=payload.day,period=workPeriod(day,day),now=new Date();
+    if(day>workDay(now))throw Error('Zukünftige Arbeitszeit kann nicht dokumentiert werden.');
+    const activities=source.workActivities||[],old=payload.id?activities.find((x)=>x.id===payload.id&&!x.deletedAt):null,oldSnapshot=old?{...old}:null;
+    if(payload.id&&(!old||old.account!==account))throw Error('Tätigkeit nicht gefunden oder nicht berechtigt.');
+    const locked=(source.workPeriods||[]).some((x)=>x.account===account&&x.period===day.slice(0,7)&&x.locked)||
+      old&&(source.workPeriods||[]).some((x)=>x.account===account&&x.period===old.day.slice(0,7)&&x.locked);
+    if(locked)throw Error('Der Berichtszeitraum ist abgeschlossen und gesperrt.');
+    const job=payload.job==='__other__'||!payload.job?null:payload.job;
+    if(!job&&!source.workSettings?.allowOther)throw Error('Die Kategorie „Sonstige Tätigkeit“ ist nicht freigegeben.');
+    if(job){
+      const order=(source.workOrders||[]).find((x)=>x.id===job);
+      if(!order)throw Error('Arbeitsauftrag nicht gefunden.');
+      if(!old||old.job!==job){
+        if(!['open','in_progress'].includes(order.status))throw Error('Der Arbeitsauftrag ist geschlossen.');
+        if(actor.role!=='admin'&&!order.generalVisible&&!(order.accounts||[]).includes(account))throw Error('Dieser Arbeitsauftrag ist deinem Konto nicht zugewiesen.');
+      }
+    }
+    const minutes=payload.minutes;
+    if(!Number.isInteger(minutes)||minutes<1||minutes>1440)throw Error('Zeitaufwand muss eine ganze Minutenzahl größer als null sein.');
+    const actual=demoWorkReport(source,day,day,[account],false).people[0]?.days[0]?.working||0;
+    const other=activities.filter((x)=>x.account===account&&x.day===day&&!x.deletedAt&&x.id!==old?.id).reduce((n,x)=>n+x.minutes,0);
+    if(other>Math.floor(actual/60000))throw Error('Bestehende Tätigkeiten überschreiten die bestätigte Arbeitszeit.');
+    if(minutes>Math.floor(actual/60000)-other)throw Error(`Für diesen Tag sind noch ${Math.max(0,Math.floor(actual/60000)-other)} Minuten tatsächlich erfasste Arbeitszeit verfügbar.`);
+    const next={id:old?.id||crypto.randomUUID(),account,day,job,description:String(payload.description||'').trim(),minutes,
+      createdAt:old?.createdAt||new Date().toISOString(),updatedAt:new Date().toISOString()};
+    if(!next.description||next.description.length>1000)throw Error('Tätigkeitsbeschreibung prüfen.');
+    if(old)Object.assign(old,next);else activities.push(next);
+    source.workActivities=activities;
+    audit={kind:'activity',account,oldValue:oldSnapshot,newValue:next,reason:old?'Tätigkeit bearbeitet':'Tätigkeit erstellt'};
+  } else if(action==='workActivityDelete'){
+    const item=(source.workActivities||[]).find((x)=>x.id===payload.id&&!x.deletedAt);
+    if(!item||item.account!==actor.id&&actor.role!=='admin')throw Error('Tätigkeit nicht gefunden oder nicht berechtigt.');
+    if((source.workPeriods||[]).some((x)=>x.account===item.account&&x.period===item.day.slice(0,7)&&x.locked))throw Error('Der Berichtszeitraum ist abgeschlossen und gesperrt.');
+    item.deletedAt=new Date().toISOString();item.updatedAt=item.deletedAt;
+    audit={kind:'activity',account:item.account,oldValue:{...item,deletedAt:null},newValue:{deleted:true},reason:payload.reason||'Tätigkeit entfernt'};
+  } else if(action==='workOrder'){
+    const orders=source.workOrders||(source.workOrders=[]),old=payload.id?orders.find((x)=>x.id===payload.id):null;
+    if(payload.id&&!old)throw Error('Arbeitsauftrag nicht gefunden.');
+    const next={id:old?.id||crypto.randomUUID(),number:String(payload.number||'').trim(),name:String(payload.name||'').trim(),
+      description:String(payload.description||'').trim(),location:String(payload.location||'').trim()||null,
+      status:payload.status||'open',plannedMinutes:payload.plannedMinutes??null,generalVisible:payload.generalVisible===true,
+      accounts:[...new Set(payload.accounts||[])],createdAt:old?.createdAt||new Date().toISOString(),createdBy:old?.createdBy||actor.id};
+    if(!next.number||!next.name||!['open','in_progress','completed','archived'].includes(next.status))throw Error('Auftragsdaten prüfen.');
+    if(old)Object.assign(old,next);else orders.push(next);
+    const tripJob=source.jobs?.find((x)=>x.id===next.id);if(tripJob)Object.assign(tripJob,{number:next.number,name:next.name});
+    audit={kind:'job',oldValue:old?{...old}:null,newValue:next,reason:payload.reason||'Arbeitsauftrag gespeichert'};
+  } else if(action==='workOtherSetting'){
+    const old=source.workSettings||{allowOther:false};source.workSettings={allowOther:payload.enabled===true};
+    audit={kind:'other_activity',oldValue:old,newValue:source.workSettings,reason:payload.reason};
+  } else if(action==='workPeriod'){
+    const locks=source.workPeriods||(source.workPeriods=[]),period=payload.period;
+    let item=locks.find((x)=>x.account===payload.account&&x.period===period);
+    if(item?.locked===payload.locked)throw Error(payload.locked?'Der Zeitraum ist bereits gesperrt.':'Der Zeitraum ist bereits geöffnet.');
+    const old=item?{...item}:{locked:false};
+    if(!item){item={account:payload.account,period,locked:false};locks.push(item);}
+    Object.assign(item,{locked:payload.locked===true,reason:payload.reason,updatedAt:new Date().toISOString()});
+    audit={kind:'period',account:payload.account,oldValue:old,newValue:{...item},reason:payload.reason};
   }
   if (audit) (source.workAudits ||= []).unshift({ ...audit,actor:actor.name,
     target:source.users.find((person) => person.id === audit.account)?.name,at:new Date().toISOString() });
@@ -122,14 +204,14 @@ function workMonth(key, change = 0) {
   return [from,offsetDay(stamp.toISOString().slice(0,10),-1)];
 }
 const workViewLabels = {
-  live:'Meine Arbeitszeit',calendar:'Kalender',account:'Stundenkonto',history:'Verlauf',corrections:'Korrekturen',
+  live:'Meine Arbeitszeit',calendar:'Kalender',orders:'Arbeitsaufträge',account:'Stundenkonto',history:'Verlauf',corrections:'Korrekturen',
   team:'Mitarbeiter',reports:'Berichte',models:'Modelle & Regeln',audit:'Protokoll',day:'Tagesansicht',
 };
 
 export function createWorkArea(ui) {
   const { root,shell,panel,p,row,btn,field,input,table,esc,when,badge } = ui;
-  let active = 'live', mode = 'week', day, account = '', owner, windowRange, selected = [], serial = 0, lastExport, editStamp;
-  let teamFilter = { query:'',status:'',sort:'name' };
+  let active = 'live', mode = 'week', day, account = '', owner, windowRange, selected = [], serial = 0, lastExport, editStamp, activityEdit, orderEdit;
+  let teamFilter = { query:'',status:'',sort:'name' }, orderFilter={query:'',status:''};
   const state = ui.state;
   const admin = () => state().user.role === 'admin';
   const today = () => state().workToday?.day?.day || workDay(Date.now());
@@ -164,6 +246,14 @@ export function createWorkArea(ui) {
   }
   const report = (s) => ui.demo() ? demoWorkReport(state(),s.from,s.to,s.ids,s.team) : ui.api('work/report?' + params(s));
   const adminData = () => ui.demo() ? {models:state().workModels || [],rules:state().workRules || {},audits:state().workAudits || [],pauses:state().pauseSettings || {}} : ui.api('work/admin');
+  const ordersData = () => {
+    if(!ui.demo())return ui.api('work/orders');
+    const current=state(),totals=new Map();
+    for(const item of current.workActivities||[])
+      if(!item.deletedAt&&item.job)totals.set(item.job,(totals.get(item.job)||0)+item.minutes);
+    return {jobs:(current.workOrders||[]).map((job)=>({...job,assignedMinutes:totals.get(job.id)||0})),
+      activities:current.workActivities||[],otherActivities:current.workSettings?.allowOther||false,today:today()};
+  };
   function metrics(summary,title = 'Zeitraum') {
     return panel(title,facts(['Ist · netto',workDuration(summary.working)],
       ['Soll',summary.target == null ? 'Nicht konfiguriert' : workDuration(summary.target)],
@@ -288,17 +378,118 @@ export function createWorkArea(ui) {
     const options = admin() ? '<fieldset class="work-people"><legend>Mitarbeitende (leer = alle)</legend>' +
       peopleList().map(([id,name]) => '<label class="row"><input type="checkbox" name="account" value="' +
         esc(id) + '"' + (selected.includes(id) ? ' checked' : '') + '> ' + esc(name) + '</label>').join('') + '</fieldset>' : '';
-    const lines = result.people.flatMap((person) => person.days.map((d) => [
-      esc(person.name),esc(workDate(d.day)),esc(when(d.start)),esc(when(d.end)),esc(workDuration(d.manualPause)),
-      esc(workDuration(d.automaticPause)),esc(workDuration(d.working)),esc(workDuration(d.target)),esc(workBalance(d.balance)),esc(workDayLabels[d.status]),
-    ]));
-    return '<div class="work-print-hide">' + panel('Zeitraum und Auswahl',row(
-      btn('Heute','workReportRange','day') + btn('Diese Woche','workReportRange','week') +
-      btn('Dieser Monat','workReportRange','month')) + form('report','Bericht anzeigen',rangeFields(s) + options)) + '</div>' +
-      '<div class="work-print-report">' + panel('Arbeitszeitbericht',p(workDate(s.from) + ' – ' + workDate(s.to)) +
-        table(['Mitarbeiter/in','Datum','Beginn','Ende','Manuelle Pause','Autom. Pause','Netto','Soll','Saldo','Status'],lines,true) +
-        correctionCards(result),'','<div class="work-print-hide">' + row(btn('CSV herunterladen','workExport','','primary') +
-          btn('Drucken / PDF','print')) + '</div>') + '</div>';
+    const month=workMonth(s.from),fullMonth=month[0]===s.from&&month[1]===s.to;
+    const reports=result.people.map((person)=>{
+      const tableRows=person.days.map((d)=>[
+        esc(workDate(d.day)),esc(new Intl.DateTimeFormat('de-DE',{weekday:'short',timeZone:'UTC'}).format(new Date(d.day+'T12:00:00Z'))),
+        esc(when(d.start)),esc(when(d.end)),esc(workDuration(d.manualPause)),esc(workDuration(d.working)),
+        esc(workDuration(d.target)),esc(workBalance(d.balance)),esc(workDuration(d.assignedMinutes*60000)),
+        esc(workDuration(d.unassignedMinutes*60000)),esc(d.overAssignedMinutes?'Überzuordnung '+d.overAssignedMinutes+' Min.':workDayLabels[d.status]),
+      ]);
+      const mobile=person.days.map((d)=>'<article class="work-item"><header><strong>'+esc(workDate(d.day)+' · '+
+        new Intl.DateTimeFormat('de-DE',{weekday:'long',timeZone:'UTC'}).format(new Date(d.day+'T12:00:00Z')))+
+        '</strong>'+badge(d.overAssignedMinutes?'Überzugeordnet':workDayLabels[d.status],d.overAssignedMinutes?'alert':'')+'</header>'+facts(
+          ['Beginn',when(d.start)],['Ende',when(d.end)],['Tatsächliche Pause',workDuration(d.manualPause)],['Nettoarbeitszeit',workDuration(d.working)],
+          ['Soll',workDuration(d.target)],['Vorläufiger Saldo',workBalance(d.balance)],['Zugeordnet',activityMinutes(d.assignedMinutes||0)],
+          ['Noch verfügbar',activityMinutes(Math.max(0,d.unassignedMinutes||0))])+ (d.automaticPause?p('Historisch automatisch geplante Pause (unverändert bis zur Umstellung): '+workDuration(d.automaticPause)):'')+
+          (d.activities?.length?'<ul>'+d.activities.map((a)=>'<li>'+esc((a.jobLabel||'Sonstige Tätigkeit')+' · '+activityMinutes(a.minutes))+'</li>').join('')+'</ul>':'')+
+          d.warnings.map((warning)=>'<p class="notice">'+esc(warning)+'</p>').join('')+'</article>').join('');
+      const activityCards=person.activities?.length?'<div class="work-corrections">'+person.activities.map((item)=>'<article class="work-item"><header><strong>'+esc(workDate(item.day)+' · '+(item.jobLabel||'Sonstige Tätigkeit'))+'</strong><strong>'+esc(activityMinutes(item.minutes))+'</strong></header><p>'+esc(item.description)+'</p></article>').join('')+'</div>':empty('Für diesen Zeitraum sind keine Tätigkeiten dokumentiert.');
+      const lock=person.locks?.find((x)=>x.period===s.from.slice(0,7)&&x.locked),open=person.corrections.filter((x)=>x.status==='open').length;
+      const lockForm=form('period',lock?'Berichtsmonat erneut öffnen':'Berichtsmonat abschließen',hidden('account',person.id)+hidden('period',s.from.slice(0,7))+hidden('locked',String(!lock))+
+        field('Begründung',input('reason','','maxlength="500" required')));
+      const closure=admin()&&fullMonth?panel('Monatsabschluss · '+person.name,
+        facts(['Unvollständige Arbeitstage',person.total.incomplete],['Offene Korrekturanträge',open],
+          ['Überzugeordnete Minuten',person.total.overAssignedMinutes||0],
+          ['Nicht zugeordnete Arbeitszeit',activityMinutes(person.total.availableMinutes||0)],
+          ['Vorläufiger Stundensaldo',workBalance(person.total.balance)])+
+        p('Nicht zugeordnete Arbeitszeit ist für sich kein Fehler. Der Abschluss sperrt Änderungen, bestätigt aber keine fehlende Arbeit.')+lockForm,
+        lock?'Gesperrt: '+(lock.lockReason||''):'Vorläufige Übersicht vor dem Abschluss.') : '';      return '<section class="work-report-person"><h2>'+esc(person.name)+'</h2>'+panel('Arbeitszeitnachweis · automatisch erfasst',
+        '<div class="work-report-desktop">'+table(['Datum','Tag','Beginn','Ende','Pause','Netto','Soll','Saldo','Zugeordnet','Verfügbar','Status'],tableRows,true)+'</div>'+ 
+        '<div class="work-report-mobile">'+mobile+'</div>'+facts(['Nettoarbeitszeit gesamt',workDuration(person.total.working)],['Tatsächlich erfasste Pausen',workDuration(person.total.manualPause)],
+          ['Zugeordnete Tätigkeiten',activityMinutes(person.total.assignedMinutes||0)],['Nicht zugeordnete Arbeitszeit',activityMinutes(person.total.availableMinutes||0)],
+          ['Überzuordnung',activityMinutes(person.total.overAssignedMinutes||0)],['Vorläufiger Stundensaldo',workBalance(person.total.balance)])+
+          '<p>Arbeitszeit wird ausschließlich aus den bestätigten Arbeitszeitereignissen berechnet. Der Stundensaldo ist vorläufig; Feiertage, Abwesenheiten und Überträge fehlen.</p>')+
+        panel('Tätigkeitsnachweis · manuell dokumentiert',activityCards)+correctionCards({people:[person]})+
+        (closure?'<div class="work-print-hide">'+closure+'</div>':'')+'</section>';
+    }).join('');
+    const historicalNotice=result.rules.automaticPauseCutover?p('Automatische Pausenplanung ist seit '+when(result.rules.automaticPauseCutover)+' eine Erinnerung. Historische automatische Pauseinträge bleiben in alten Berichten unverändert erhalten und sind als geplante Alt-Einträge gekennzeichnet.'):
+      p('Automatische Pausenplanung erzeugt keine tatsächliche Pause. Nur bestätigte Pausenereignisse werden als Pause gewertet.');
+    return '<div class="work-print-hide">'+panel('Monatsauswahl und Berichte',row(
+      btn('‹ Vormonat','workReportRange','previous')+btn('Aktueller Monat','workReportRange','month')+btn('Nächster Monat ›','workReportRange','next'))+
+      form('report','Bericht anzeigen',rangeFields(s)+options))+panel('Export und Druck',row(
+        btn('Arbeitszeit als PDF','workPdf','time','primary')+btn('Tätigkeiten als PDF','workPdf','activity')+btn('Kombinierten PDF-Bericht','workPdf','combined')+
+        btn('Arbeitszeit als CSV','workExport','time')+btn('Tätigkeiten als CSV','workExport','activity')+btn('Drucken','print')))+historicalNotice+'</div>'+
+      '<div class="work-print-report">'+reports+'</div>';
+  }
+  const orderStatusNames={open:'Offen',in_progress:'In Bearbeitung',completed:'Abgeschlossen',archived:'Archiviert'};
+  const activityMinutes=(minutes)=>Math.floor(minutes/60)+' Std. '+String(minutes%60).padStart(2,'0')+' Min.';
+  function activityEntry(data,selectedDay,item=null){
+    const choices=(data.jobs||[]).filter((job)=>['open','in_progress'].includes(job.status)||job.id===item?.job)
+      .map((job)=>[job.id,job.number+' · '+job.name]);
+    if(data.otherActivities)choices.push(['__other__','Sonstige Tätigkeit']);
+    const duration=item?.minutes||0,hours=Math.floor(duration/60),minutes=duration%60;
+    return panel(item?'Tätigkeit bearbeiten':'Tätigkeit hinzufügen',form('activity',item?'Änderung speichern':'Tätigkeit speichern',
+      hidden('id',item?.id||'')+field('Arbeitstag',date('day',item?.day||selectedDay))+
+      field('Arbeitsauftrag',pick('job',choices,item?.job||choices[0]?.[0]||''))+
+      field('Tätigkeit','<textarea name="description" rows="3" maxlength="1000" required>'+esc(item?.description||'')+'</textarea>')+
+      '<div class="work-duration-input">'+field('Stunden',number('hours',hours,0,24,true))+field('Minuten',number('minutes',minutes,0,59,true))+'</div>'+
+      '<p class="muted">Es wird ausschließlich bereits bestätigte Nettoarbeitszeit zugeordnet. Zeitstempel und Pausen bleiben unverändert.</p>'+
+      (item?'<button type="button" data-act="workCancelEdit">Abbrechen</button>':'')),
+      'Zeiterfassung und Tätigkeitszuordnung werden getrennt gespeichert.');
+  }
+  function orderCard(job,people=[],isAdmin=false){
+    const assignment=job.accounts?.map((id)=>people.find((x)=>x.id===id)?.name).filter(Boolean).join(', ')||'Keine Einzelzuweisung';
+    return '<article class="work-item"><header><strong>'+esc(job.number+' · '+job.name)+'</strong>'+badge(orderStatusNames[job.status]||job.status,job.status==='in_progress'?'good':'')+'</header>'+
+      (job.description?p(job.description):'')+facts(['Arbeitsort',job.location||'—'],['Zuweisung',isAdmin?assignment:job.generalVisible?'Allgemein freigegeben':'Dir zugewiesen'],
+        ['Planwert',job.plannedMinutes?activityMinutes(job.plannedMinutes):'Nicht festgelegt'],['Dokumentiert',activityMinutes(job.assignedMinutes||0)])+
+      (isAdmin?row(btn('Bearbeiten','workOrderEdit',job.id,'small')+(job.status!=='archived'?btn('Archivieren','workOrderArchive',job.id,'small'):'')):'')+'</article>';
+  }
+  function orderManager(data){
+    const people=(state().users||[]).filter((person)=>person.role==='employee');
+    const job=orderEdit?data.jobs.find((item)=>item.id===orderEdit):null;
+    const jobForm=panel(job?'Arbeitsauftrag bearbeiten':'Arbeitsauftrag erstellen',form('order',job?'Änderungen speichern':'Arbeitsauftrag erstellen',
+      hidden('id',job?.id||'')+field('Auftragsnummer',input('number',job?.number||'','maxlength="40" required'))+
+      field('Name',input('name',job?.name||'','maxlength="160" required'))+
+      field('Beschreibung','<textarea name="description" rows="2" maxlength="1000">'+esc(job?.description||'')+'</textarea>')+
+      field('Arbeitsort',input('location',job?.location||'','maxlength="200"'))+
+      field('Status',pick('status',Object.entries(orderStatusNames),job?.status||'open'))+
+      field('Geplanter Zeitaufwand in Minuten',number('plannedMinutes',job?.plannedMinutes??'',1,1000000))+
+      '<fieldset class="work-people"><legend>Zugewiesene Mitarbeitende</legend>'+people.map((person)=>'<label class="row"><input type="checkbox" name="account" value="'+esc(person.id)+'"'+(job?.accounts?.includes(person.id)?' checked':'')+'> '+esc(person.name)+'</label>').join('')+'</fieldset>'+
+      '<label class="row"><input type="checkbox" name="generalVisible"'+(job?.generalVisible?' checked':'')+'> Für alle Mitarbeitenden freigeben</label>'+
+      (job?'<button type="button" data-act="workCancelEdit">Bearbeitung abbrechen</button>':'')),
+      'Der geplante Zeitaufwand ist ein Planwert und verändert keine erfassten Arbeitszeiten.');
+    const visible=data.jobs.filter((item)=>(!orderFilter.status||item.status===orderFilter.status)&&
+      (item.number+' '+item.name+' '+(item.location||'')).toLocaleLowerCase('de').includes(orderFilter.query.toLocaleLowerCase('de')));
+    const filter=panel('Arbeitsaufträge filtern',form('orderFilter','Filter anwenden',
+      field('Auftragsnummer, Name oder Arbeitsort',input('query',orderFilter.query,'maxlength="120"'))+
+      field('Status',pick('status',[['','Alle Status'],...Object.entries(orderStatusNames)],orderFilter.status))));
+    const settings=panel('Freigabe für sonstige Tätigkeiten',form('otherSetting','Einstellung speichern',
+      '<label class="row"><input type="checkbox" name="enabled"'+(data.otherActivities?' checked':'')+'> Kategorie „Sonstige Tätigkeit“ freigeben</label>'+field('Begründung',input('reason','','maxlength="500" required'))),
+      'Die Freigabe ermöglicht allgemeine Tätigkeiten ohne Einzelauftrag.');
+    return jobForm+filter+panel('Arbeitsaufträge',visible.length?'<div class="work-corrections">'+visible.map((item)=>orderCard(item,people,true)).join('')+'</div>':empty('Keine Arbeitsaufträge entsprechen dem Filter.'))+settings;
+  }
+  function ordersView(data,person,selectedDay){
+    const d=person?.days.find((entry)=>entry.day===selectedDay),actual=d?.working||0,assigned=d?.assignedMinutes||0,available=d?.availableMinutes||0;
+    const locked=d?.periodLocked===true,percentage=actual?Math.min(100,Math.max(0,assigned/Math.floor(actual/60000)*100)):0;
+    const conflict=d?.overAssignedMinutes>0;
+    const summary=panel('Zeitzuordnung · '+workDate(selectedDay),facts(
+      ['🔒 Tatsächlich erfasste Nettoarbeitszeit',workDuration(actual)],['Zugeordnet',activityMinutes(assigned)],
+      [conflict?'Überzuordnung':'Noch verfügbar',activityMinutes(Math.abs(available))],['Dokumentierte Tätigkeiten',d?.activities?.length||0])+
+      '<div class="work-progress"><progress max="100" value="'+percentage+'" aria-label="Zeitzuordnung '+Math.round(percentage)+' Prozent"></progress><span>'+Math.round(percentage)+' % zugeordnet</span></div>'+
+      (locked?p('Der Berichtszeitraum ist abgeschlossen und gesperrt. Tätigkeiten sind schreibgeschützt.'):'')+
+      (conflict?'<p class="error" role="alert">Tätigkeitszeiten überschreiten die tatsächliche Arbeitszeit um '+esc(activityMinutes(d.overAssignedMinutes))+'. Weitere Zuordnungen sind gesperrt. Bitte eine Tätigkeit korrigieren.</p>':'')+
+      (d?.warnings||[]).map((warning)=>'<p class="notice">'+esc(warning)+'</p>').join(''));
+    const activities=d?.activities||[];
+    const list=panel('Dokumentierte Tätigkeiten',activities.length?'<div class="work-corrections">'+activities.map((item)=>
+      '<article class="work-item"><header><strong>'+esc(item.jobLabel||'Sonstige Tätigkeit')+'</strong><strong>'+esc(activityMinutes(item.minutes))+'</strong></header><p>'+esc(item.description)+'</p>'+
+      (!locked?row(btn('Bearbeiten','workActivityEdit',item.id,'small')+btn('Entfernen','workActivityDelete',item.id,'small')):'')+'</article>').join('')+'</div>':empty('Für diesen Arbeitstag ist noch keine Tätigkeit dokumentiert.'),
+      locked?'Abgeschlossene Zeiträume können nur nach administrativem erneuten Öffnen geändert werden.':'Die Summe bleibt auf die serverseitig bestätigte Nettoarbeitszeit begrenzt.');
+    const assignedJobs=data.jobs.filter((job)=>['open','in_progress'].includes(job.status));
+    const personalOrders=panel('Meine Arbeitsaufträge',assignedJobs.length?'<div class="work-corrections">'+assignedJobs.map((job)=>orderCard(job,state().users||[],false)).join('')+'</div>':empty('Dir sind aktuell keine offenen Arbeitsaufträge zugewiesen.'));
+    return '<div class="work-order-layout">'+(admin()?orderManager(data):'')+
+      panel('Arbeitstag auswählen',form('orderDay','Arbeitstag anzeigen',field('Arbeitstag',date('day',selectedDay))))+personalOrders+summary+
+      (!locked?activityEntry(data,selectedDay,activityEdit?activities.find((item)=>item.id===activityEdit):null):'')+list+'</div>';
   }
   function models(data) {
     return panel('Arbeitszeitmodell hinterlegen',form('model','Modell speichern',
@@ -314,8 +505,15 @@ export function createWorkArea(ui) {
         field('Lange Nettoarbeitszeit ab Minuten',number('longMinutes',data.rules.longMinutes ?? '',1)) +
         field('Pausenhinweis ab Anwesenheit in Minuten',number('pauseAfterMinutes',data.rules.pauseAfterMinutes ?? '',1)) +
         field('Minimum manuell erfasste Pause in Minuten',number('minPauseMinutes',data.rules.minPauseMinutes ?? '',1)) +
+        field('Reguläre werktägliche Arbeitszeit in Minuten',number('regularMinutes',data.rules.regularMinutes??480,1,1440,true))+
+        field('Tägliche Höchstarbeitszeit in Minuten',number('maximumMinutes',data.rules.maximumMinutes??600,1,1440,true))+
+        field('Ruhepause bei mehr als sechs Stunden (Minuten)',number('pauseOverSixMinutes',data.rules.pauseOverSixMinutes??30,0,1440,true))+
+        field('Ruhepause bei mehr als neun Stunden (Minuten)',number('pauseOverNineMinutes',data.rules.pauseOverNineMinutes??45,0,1440,true))+
+        field('Mindestdauer eines anrechenbaren Abschnitts',number('pauseSegmentMinutes',data.rules.pauseSegmentMinutes??15,1,240,true))+
+        field('Maximale ununterbrochene Arbeit (Minuten)',number('continuousWorkMinutes',data.rules.continuousWorkMinutes??360,1,1440,true))+
+        field('Ruhezeit zwischen Einsätzen (Minuten)',number('restMinutes',data.rules.restMinutes??660,1,1440,true))+
         field('Begründung',text('reason'))),
-        'Leere Grenzen schalten einen Hinweis aus. Hinweise verändern keine erfasste Zeit.') +
+        'Standardhinweise für volljährige Beschäftigte nach ArbZG §§ 3–5. Betriebliche Abweichungen und Ausgleichszeiträume rechtlich prüfen. Hinweise verändern keine erfasste Zeit.') +
       panel('Automatische Pause je Konto',form('autoPause','Pausenplanung speichern',
         field('Mitarbeiter/in',pick('account',peopleList(),state().user.id)) +
         '<label class="row"><input type="checkbox" name="enabled"> Automatische Planung aktivieren</label>' +
@@ -329,7 +527,8 @@ export function createWorkArea(ui) {
       }),true));
   }
   function audit(data) {
-    const kinds = {model:'Modell',rules:'Hinweisregel',correction:'Korrektur',pause:'Automatische Pause'};
+    const kinds = {model:'Modell',rules:'Hinweisregel',correction:'Korrektur',pause:'Pausenplanung',job:'Arbeitsauftrag',assignment:'Zuweisung',
+      activity:'Tätigkeit',period:'Berichtszeitraum',other_activity:'Sonstige Tätigkeit'};
     return panel('Änderungsprotokoll',data.audits.length ? '<div class="work-corrections">' + data.audits.map((entry) =>
       '<article class="work-item"><header><strong>' + esc(kinds[entry.kind]) +
       '</strong><time>' + esc(when(entry.at)) + '</time></header>' + p([entry.target,entry.actor,entry.reason].filter(Boolean).join(' · ')) +
@@ -339,7 +538,7 @@ export function createWorkArea(ui) {
       empty('Es sind noch keine Änderungen protokolliert.'),'Die letzten 250 Änderungen.');
   }
   function workNav() {
-    const personal = ['live','calendar','account','history','corrections'];
+    const personal = ['live','calendar','orders','account','history','corrections'];
     const team = admin() ? ['team','reports','models','audit'] : ['reports'];
     return '<nav class="work-navigation" aria-label="Arbeitszeitansichten">' +
       tabs(personal.map((key) => [key,workViewLabels[key]]),'workView',active,'Persönliche Ansichten') +
@@ -349,8 +548,8 @@ export function createWorkArea(ui) {
     const id = state().user.id;
     if (owner !== id) {
       owner = id; active = 'live'; mode = 'week'; day = undefined; account = '';
-      windowRange = undefined; selected = []; editStamp = undefined; lastExport = undefined;
-      teamFilter = {query:'',status:'',sort:'name'};
+      windowRange = undefined; selected = []; editStamp = undefined; lastExport = undefined;activityEdit=undefined;orderEdit=undefined;
+      teamFilter = {query:'',status:'',sort:'name'};orderFilter={query:'',status:''};
     }
   }
   async function render() {
@@ -364,7 +563,15 @@ export function createWorkArea(ui) {
     if (live) { ui.startClock(); return; }
     const target = root.querySelector('#work-area-result');
     try {
-      const s = scope(), result = ['models','audit'].includes(active) ? await adminData() : await report(s);
+      const s = scope();
+      if(active==='orders'){
+        const selectedDay=day||today();
+        const [data,dayReport]=await Promise.all([ordersData(),report({from:selectedDay,to:selectedDay,team:false,ids:[]})]);
+        if(!target.isConnected||token!==serial)return;
+        target.innerHTML=ordersView(data,dayReport.people?.[0],selectedDay);
+        return;
+      }
+      const result = ['models','audit'].includes(active) ? await adminData() : await report(s);
       if (!target.isConnected || token !== serial) return;
       const person = result.people?.[0];
       if (active === 'calendar') target.innerHTML = calendar(s,person);
@@ -397,22 +604,45 @@ export function createWorkArea(ui) {
     else if (action === 'workPerson') { account = value; day = windowRange?.[1] || today(); active = 'day'; editStamp = undefined; }
     else if (action === 'workRequest') editStamp = value;
     else if (action === 'workReportRange') {
-      const key = today(), week = weekRange(key);
-      windowRange = value === 'day' ? [key,key] : value === 'week' ? [week.days[0],week.days[6]] : workMonth(key);
+      const key = today(), week = weekRange(key),current=windowRange?.[0]||day||key;
+      windowRange = value === 'day' ? [key,key] : value === 'week' ? [week.days[0],week.days[6]] :
+        value==='previous'?workMonth(current,-1):value==='next'?workMonth(current,1):workMonth(key);
     }
     else if (action === 'workOffset') {
       const d = day || today(), step = Number(value);
       day = !step ? today() : mode === 'week' ? offsetDay(d,step * 7) : mode === 'month' ? workMonth(d,step)[0] :
         String(Number(d.slice(0,4)) + step).padStart(4,'0') + '-01-01';
+    } else if(action==='workActivityEdit')activityEdit=value;
+    else if(action==='workCancelEdit'){activityEdit=undefined;orderEdit=undefined;}
+    else if(action==='workOrderEdit')orderEdit=value;
+    else if(action==='workOrderArchive'){
+      const order=(await ordersData()).jobs.find((item)=>item.id===value);
+      if(!order)return;
+      await ui.save('workOrder',{...order,status:'archived',accounts:order.accounts||[],reason:'Arbeitsauftrag archiviert'},crypto.randomUUID());
+      orderEdit=undefined;
+    } else if(action==='workActivityDelete'){
+      if(!confirm('Diese Tätigkeit entfernen? Die Änderung wird protokolliert.'))return;
+      await ui.save('workActivityDelete',{id:value,reason:'Tätigkeit entfernt'},crypto.randomUUID());
+      activityEdit=undefined;
     } else if (action === 'workExport') {
       if (!lastExport) return;
       const link = document.createElement('a');
-      if (!ui.demo()) link.href = '/api/work/export.csv?' + params(lastExport.s);
+      const kind=value||'time';
+      if (!ui.demo()) link.href = (kind==='activity'?'/api/work/activities.csv?':'/api/work/time.csv?') + params(lastExport.s);
       else {
-        link.href = URL.createObjectURL(new Blob([workCSV(lastExport.result)],{type:'text/csv;charset=utf-8'}));
-        setTimeout(() => URL.revokeObjectURL(link.href),900);
+        const content=kind==='activity'?workActivityCSV(lastExport.result):workTimeCSV(lastExport.result);
+        link.href = URL.createObjectURL(new Blob([content],{type:'text/csv;charset=utf-8'}));
       }
-      link.download = 'arbeitszeiten.csv'; link.click(); return;
+      link.download = kind==='activity'?'Taetigkeitsnachweis.csv':'Arbeitszeitnachweis.csv';link.click();
+      if(ui.demo())setTimeout(()=>URL.revokeObjectURL(link.href),900);return;
+    } else if(action==='workPdf'){
+      if(!lastExport)return;
+      const kind=['time','activity','combined'].includes(value)?value:'combined',link=document.createElement('a');
+      if(ui.demo()){
+        const blob=await browserWorkPdf(lastExport.result,kind);link.href=URL.createObjectURL(blob);link.download='Beispielbericht_'+kind+'.pdf';link.click();setTimeout(()=>URL.revokeObjectURL(link.href),1000);return;
+      }
+      link.href='/api/work/report.pdf?'+params(lastExport.s)+'&kind='+encodeURIComponent(kind);
+      link.download='Arbeitszeitbericht.pdf';link.click();return;
     }
     return render();
   }
@@ -434,6 +664,10 @@ export function createWorkArea(ui) {
         workPeriod(data.from,data.to); windowRange = [data.from,data.to];
         if (type === 'team') teamFilter = {query:data.query,status:data.status,sort:data.sort};
         if (type === 'report') selected = values.getAll('account');
+      } else if(type==='orderDay'){
+        workPeriod(data.day,data.day);day=data.day;
+      } else if(type==='orderFilter'){
+        orderFilter={query:data.query||'',status:data.status||''};
       } else {
         if (node.pending) {
           const fresh = ui.demo() ? state() : await ui.api('state');
@@ -447,10 +681,21 @@ export function createWorkArea(ui) {
             return {id:data.id,status:data.status,decision:data.decision};
           },
           model: () => ({account:data.account,validFrom:data.validFrom,name:data.name,reason:data.reason,minutes:daysShort.map((_,i) => n('d'+i))}),
-          rules: () => ({longMinutes:n('longMinutes'),pauseAfterMinutes:n('pauseAfterMinutes'),minPauseMinutes:n('minPauseMinutes'),reason:data.reason}),
+          rules: () => ({longMinutes:n('longMinutes'),pauseAfterMinutes:n('pauseAfterMinutes'),minPauseMinutes:n('minPauseMinutes'),
+            regularMinutes:n('regularMinutes'),maximumMinutes:n('maximumMinutes'),pauseOverSixMinutes:n('pauseOverSixMinutes'),
+            pauseOverNineMinutes:n('pauseOverNineMinutes'),pauseSegmentMinutes:n('pauseSegmentMinutes'),
+            continuousWorkMinutes:n('continuousWorkMinutes'),restMinutes:n('restMinutes'),reason:data.reason}),
           autoPause: () => ({account:data.account,enabled:values.has('enabled'),afterMinutes:n('afterMinutes'),durationMinutes:n('durationMinutes'),reason:data.reason}),
+          activity: () => ({id:data.id||undefined,day:data.day,job:data.job==='__other__'?null:data.job,
+            description:data.description,minutes:n('hours')*60+n('minutes')}),
+          order: () => ({id:data.id||undefined,number:data.number,name:data.name,description:data.description,
+            location:data.location,status:data.status,plannedMinutes:n('plannedMinutes'),generalVisible:values.has('generalVisible'),
+            accounts:values.getAll('account'),reason:data.reason||'Arbeitsauftrag gespeichert'}),
+          otherSetting: () => ({enabled:values.has('enabled'),reason:data.reason}),
+          period: () => ({account:data.account,period:data.period,locked:data.locked==='true',reason:data.reason}),
         };
-        const names = {correction:'workCorrection',review:'workReview',model:'workModel',rules:'workRules',autoPause:'workAdminPause'};
+        const names = {correction:'workCorrection',review:'workReview',model:'workModel',rules:'workRules',autoPause:'workAdminPause',
+          activity:'workActivity',order:'workOrder',otherSetting:'workOtherSetting',period:'workPeriod'};
         const payload = node.pending?.payload || payloads[type]();
         const key = node.pending?.key || crypto.randomUUID();
         try { await ui.save(names[type],payload,key); }
@@ -467,6 +712,8 @@ export function createWorkArea(ui) {
           throw failure;
         }
         editStamp = undefined;
+        if(type==='activity'){day=data.day;activityEdit=undefined;}
+        if(type==='order')orderEdit=undefined;
       }
       await render();
     } catch (failure) { error.textContent = failure.message; }
@@ -477,6 +724,10 @@ export function createWorkArea(ui) {
       const node = root.querySelector('#work-live-timeline');
       if (node) node.innerHTML = timeline(state().workToday?.day?.stamps || []);
     },
-    open(view = 'live') { resetOwner(); active = view; account = ''; windowRange = undefined; editStamp = undefined; },
+    open(view = 'live',initialDay,initialState={}) {
+      resetOwner(); active = view; account = ''; windowRange = undefined; editStamp = undefined;
+      if(initialDay)day=workPeriod(initialDay,initialDay).from;
+      orderEdit=initialState.order||undefined;activityEdit=initialState.activity||undefined;
+    },
   };
 }

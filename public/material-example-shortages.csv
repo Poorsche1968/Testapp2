@@ -1,0 +1,6 @@
+﻿"DEMO · BEISPIELDOKUMENT";"Alle Angaben sind fiktive Beispieldaten";"";"";"";"";"";"";"";""
+"Fahrzeug";"Kennzeichen";"Material";"Kategorie";"Einheit";"Soll";"Ist-Bestand";"Fehlmenge";"Bestandsstatus";"Physischer Zustand"
+"Bus 03";"GÖ-DE 980";"Fluchtstäbe";"Vermessungsgeräte";"Stk.";"5";"1";"4";"Teilweise vorhanden";"Nicht dokumentiert"
+"Bus 07";"GÖ-DE 1980";"Fluchtstäbe";"Vermessungsgeräte";"Stk.";"8";"6";"2";"Teilweise vorhanden";"Nicht dokumentiert"
+"Bus 07";"GÖ-DE 1980";"Stative";"Vermessungsgeräte";"Stk.";"3";"0";"3";"Vollständig fehlend";"Nicht dokumentiert"
+"Bus 07";"GÖ-DE 1980";"Prismen";"Vermessungszubehör";"Stk.";"4";"2";"2";"Teilweise vorhanden";"Nicht dokumentiert"
