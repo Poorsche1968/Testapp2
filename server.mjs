@@ -28,8 +28,12 @@ import { state, readableFile } from './lib/read.mjs';
 import { mutate } from './lib/actions.mjs';
 import { reconcileDuePause, sweepDuePauses } from './lib/work-pause.mjs';
 import { readWorkWeek } from './lib/work-week.mjs';
-import { readWorkAdmin, readWorkReport } from './lib/work-management.mjs';
-import { workCSV } from './public/work-report.js';
+import { readWorkAdmin, readWorkOrders, readWorkReport } from './lib/work-management.mjs';
+import { workActivityCSV, workCSV, workTimeCSV } from './public/work-report.js';
+import { buildWorkPdf } from './lib/work-pdf.mjs';
+import { readVehicleDetail, fleetReport } from './lib/fleet.mjs';
+import { fleetCSV, fleetPrintHTML, buildFleetPdf } from './lib/fleet-output.mjs';
+import { readMaterialReport, materialCSV, materialPrintHTML, buildMaterialPdf } from './lib/material-reports.mjs';
 
 const publicDir = new URL('./public/', import.meta.url),
   staticFiles = new Map([
@@ -42,10 +46,29 @@ const publicDir = new URL('./public/', import.meta.url),
     ['/clock.js', ['clock.js', 'text/javascript']],
     ['/week.js', ['week.js', 'text/javascript']],
     ['/work-report.js', ['work-report.js', 'text/javascript']],
+    ['/work-pdf.js', ['work-pdf.js', 'text/javascript']],
     ['/work-area.js', ['work-area.js', 'text/javascript']],
     ['/sample.js', ['sample.js', 'text/javascript']],
     ['/demo-qr.js', ['demo-qr.js', 'text/javascript']],
     ['/example.png', ['example.png', 'image/png']],
+    ['/vehicle-example-overview.pdf',['vehicle-example-overview.pdf','application/pdf']],
+    ['/vehicle-example-trips.pdf',['vehicle-example-trips.pdf','application/pdf']],
+    ['/vehicle-example-maintenance.pdf',['vehicle-example-maintenance.pdf','application/pdf']],
+    ['/vehicle-example-history.pdf',['vehicle-example-history.pdf','application/pdf']],
+    ['/vehicle-example-overview.csv',['vehicle-example-overview.csv','text/csv; charset=utf-8']],
+    ['/vehicle-example-trips.csv',['vehicle-example-trips.csv','text/csv; charset=utf-8']],
+    ['/vehicle-example-maintenance.csv',['vehicle-example-maintenance.csv','text/csv; charset=utf-8']],
+    ['/vehicle-example-history.csv',['vehicle-example-history.csv','text/csv; charset=utf-8']],
+    ['/material-example-overview.pdf',['material-example-overview.pdf','application/pdf']],
+    ['/material-example-shortages.pdf',['material-example-shortages.pdf','application/pdf']],
+    ['/material-example-movements.pdf',['material-example-movements.pdf','application/pdf']],
+    ['/material-example-inventory.pdf',['material-example-inventory.pdf','application/pdf']],
+    ['/material-example-vehicle.pdf',['material-example-vehicle.pdf','application/pdf']],
+    ['/material-example-overview.csv',['material-example-overview.csv','text/csv; charset=utf-8']],
+    ['/material-example-shortages.csv',['material-example-shortages.csv','text/csv; charset=utf-8']],
+    ['/material-example-movements.csv',['material-example-movements.csv','text/csv; charset=utf-8']],
+    ['/material-example-inventory.csv',['material-example-inventory.csv','text/csv; charset=utf-8']],
+    ['/material-example-vehicle.csv',['material-example-vehicle.csv','text/csv; charset=utf-8']],
     ['/icon-192.png', ['icon-192.png', 'image/png']],
     ['/icon.svg', ['icon.svg', 'image/svg+xml']],
     ['/icon-512.png', ['icon-512.png', 'image/png']],
@@ -203,19 +226,17 @@ let processing = 0;
 async function upload(u, p) {
   const key = ident(p.key),
     kind = p.kind;
-  ensure(
-    kind === 'photo' || (kind === 'logo' && u.role === 'admin'),
-    'Upload nicht erlaubt.',
-    403,
-  );
+  ensure(['photo','logo','vehicle_image','vehicle_document','material_image'].includes(kind) &&
+    (kind==='photo'||u.role==='admin'), 'Upload nicht erlaubt.',403);
   ensure(typeof p.data === 'string', 'Bilddatei auswählen.');
-  const parsed =
-    /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/]+={0,2})$/.exec(
-      p.data,
-    );
-  ensure(parsed, 'Bitte eine PNG-, JPEG- oder WebP-Datei wählen.');
+  const parsed=/^data:(application\/pdf|image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/]+={0,2})$/.exec(p.data);
+  ensure(parsed,kind==='vehicle_document'?'Bitte eine PDF-, JPEG- oder PNG-Datei wählen.':'Bitte eine PNG-, JPEG- oder WebP-Datei wählen.');
   const content = Buffer.from(parsed[2], 'base64');
-  ensure(content.length <= 8 * 1024 * 1024, 'Höchstens 8 MB je Bild.', 413);
+  ensure(content.length <= 8 * 1024 * 1024, 'Höchstens 8 MB je Datei.', 413);
+  const allowedMime=kind==='vehicle_document'?['application/pdf','image/png','image/jpeg']:
+    ['vehicle_image','material_image'].includes(kind)?['image/png','image/jpeg','image/webp']:
+    kind==='logo'?['image/png']:['image/png','image/jpeg','image/webp'];
+  ensure(allowedMime.includes(parsed[1]),'Dateityp für diesen Upload nicht erlaubt.');
   const fingerprint = hash(content),
     previous = await one(
       db,
@@ -237,30 +258,20 @@ async function upload(u, p) {
     429,
   );
   processing++;
-  let meta;
   try {
-    const img = sharp(content, { failOn: 'error', limitInputPixels: 25000000 });
-    meta = await img.metadata();
-    ensure(
-      formats[meta.format] === parsed[1] && (!meta.pages || meta.pages === 1),
-      'Dateityp oder Bildformat prüfen.',
-    );
-    if (kind === 'logo') {
-      ensure(
-        meta.format === 'png' && meta.hasAlpha,
-        'Das Firmenlogo muss eine transparente PNG-Datei sein.',
-      );
-      ensure(
-        !(await img.stats()).isOpaque,
-        'Das Firmenlogo muss transparente Bildbereiche enthalten.',
-      );
-    } else await img.stats();
-  } catch (e) {
-    if (e instanceof ClientError) throw e;
-    fail('Das Bild ist beschädigt oder überschreitet 25 Megapixel.');
-  } finally {
-    processing--;
-  }
+    if(parsed[1]==='application/pdf'){
+      ensure(content.subarray(0,5).toString('ascii')==='%PDF-'&&content.lastIndexOf(Buffer.from('%%EOF'))>=0,
+        'Die PDF-Datei ist beschädigt oder hat eine ungültige Dateisignatur.');
+    }else{
+      const img=sharp(content,{failOn:'error',limitInputPixels:25000000}),meta=await img.metadata();
+      ensure(formats[meta.format]===parsed[1]&&(!meta.pages||meta.pages===1),'Dateityp oder Bildformat prüfen.');
+      if(kind==='logo'){
+        ensure(meta.format==='png'&&meta.hasAlpha,'Das Firmenlogo muss eine transparente PNG-Datei enthalten.');
+        ensure(!(await img.stats()).isOpaque,'Das Firmenlogo muss transparente Bildbereiche enthalten.');
+      }else await img.stats();
+    }
+  }catch(e){if(e instanceof ClientError)throw e;fail('Die Datei ist beschädigt oder das Bild überschreitet 25 Megapixel.');}
+  finally{processing--;}
   const id = uuid(),
     temp = resolve(storage, id + '.tmp'),
     dest = resolve(storage, id);
@@ -369,7 +380,42 @@ async function route(req, res) {
     return json(res, await state(account));
   }
   ensure(account, 'Bitte erneut anmelden.', 401);
+  if(get&&path.startsWith('/api/fleet/vehicle/'))
+    return json(res,await readVehicleDetail(account,path.slice('/api/fleet/vehicle/'.length),{
+      from:url.searchParams.get('from'),to:url.searchParams.get('to')}));
+  if(get&&path==='/api/fleet/report'){
+    const report=await fleetReport(account,{kind:url.searchParams.get('kind')||'overview',vehicle:url.searchParams.get('vehicle'),from:url.searchParams.get('from'),to:url.searchParams.get('to')});
+    const format=url.searchParams.get('format')||'json';
+    if(format==='csv'){
+      const csv=fleetCSV(report);res.writeHead(200,{'Content-Type':'text/csv; charset=utf-8','Content-Disposition':`attachment; filename="Fahrzeugbericht_${report.kind}.csv"`});return res.end(req.method==='HEAD'?undefined:csv);
+    }
+    if(format==='pdf'){
+      const logo=report.logo?await readFile(resolve(storage,report.logo)).catch(()=>null):null;
+      const pdf=await buildFleetPdf(report,logo);res.writeHead(200,{'Content-Type':'application/pdf','Content-Disposition':`attachment; filename="Fahrzeugbericht_${report.kind}.pdf"`,'Content-Length':pdf.length});return res.end(req.method==='HEAD'?undefined:pdf);
+    }
+    if(format==='print'){
+      const html=fleetPrintHTML(report);res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Content-Disposition':'inline; filename="Fahrzeugbericht_Druckansicht.html"'});return res.end(req.method==='HEAD'?undefined:html);
+    }
+    ensure(format==='json','Berichtsformat prüfen.');return json(res,report);
+  }
+  if(get&&path==='/api/materials/report'){
+    const report=await readMaterialReport(account,{kind:url.searchParams.get('kind')||'overview',vehicle:url.searchParams.get('vehicle'),from:url.searchParams.get('from'),to:url.searchParams.get('to')});
+    const format=url.searchParams.get('format')||'json';
+    if(format==='csv'){
+      const csv=materialCSV(report);res.writeHead(200,{'Content-Type':'text/csv; charset=utf-8','Content-Disposition':`attachment; filename="${report.title.replaceAll(' ','_')}.csv"`,'Cache-Control':'no-store'});return res.end(req.method==='HEAD'?undefined:csv);
+    }
+    if(format==='pdf'){
+      const logo=report.logo?await readFile(resolve(storage,report.logo)).catch(()=>null):null;
+      const pdf=await buildMaterialPdf(report,logo);res.writeHead(200,{'Content-Type':'application/pdf','Content-Disposition':`attachment; filename="${report.title.replaceAll(' ','_')}.pdf"`,'Content-Length':pdf.length,'Cache-Control':'no-store'});return res.end(req.method==='HEAD'?undefined:pdf);
+    }
+    if(format==='print'){
+      res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store'});return res.end(req.method==='HEAD'?undefined:materialPrintHTML(report));
+    }
+    ensure(format==='json','Berichtsformat nicht unterstützt.');
+    res.setHeader('Cache-Control','no-store');return json(res,report);
+  }
   if (get && path === '/api/work/admin') return json(res, await readWorkAdmin(account));
+  if (get && path === '/api/work/orders') return json(res, await readWorkOrders(account));
   if (get && ['/api/work/report', '/api/work/export.csv'].includes(path)) {
     await reconcileDuePause(account.id);
     const params = url.searchParams;
@@ -380,7 +426,30 @@ async function route(req, res) {
       'Content-Type': 'text/csv; charset=utf-8',
       'Content-Disposition': 'attachment; filename="arbeitszeiten.csv"',
     });
-    return res.end(req.method === 'HEAD' ? undefined : workCSV(result));
+    return res.end(req.method === 'HEAD' ? undefined : workTimeCSV(result));
+  }
+  if (get && ['/api/work/time.csv','/api/work/activities.csv','/api/work/report.pdf'].includes(path)) {
+    await reconcileDuePause(account.id);
+    const params=url.searchParams,result=await readWorkReport(account,params.get('from'),params.get('to'),params.get('accounts'),params.get('team')==='1');
+    if(path==='/api/work/report.pdf'){
+      const kind=params.get('kind')||'combined';
+      ensure(['time','activity','combined'].includes(kind),'PDF-Berichtstyp prüfen.');
+      const brand=await one(db,'SELECT logo,organization_name FROM appearance');
+      result.companyName=brand?.organization_name||'';
+      let logo=null;
+      if(brand?.logo)logo=await readFile(resolve(storage,brand.logo)).catch(()=>null);
+      const pdf=await buildWorkPdf(result,kind,logo);
+      const who=result.people.length===1?result.people[0].id.slice(0,8):'Team';
+      const month=result.from.slice(0,7);
+      res.writeHead(200,{'Content-Type':'application/pdf','Content-Disposition':`attachment; filename="${kind==='time'?'Arbeitszeitnachweis':kind==='activity'?'Taetigkeitsnachweis':'Arbeitszeit-und-Taetigkeitsnachweis'}_${who}_${month}.pdf"`,'Content-Length':pdf.length});
+      return res.end(req.method==='HEAD'?undefined:pdf);
+    }
+    const activities=path==='/api/work/activities.csv';
+    const data=activities?workActivityCSV(result):workTimeCSV(result);
+    const who=result.people.length===1?result.people[0].id.slice(0,8):'Team';
+    const filename=(activities?'Taetigkeitsnachweis_':'Arbeitszeitnachweis_')+who+'_'+result.from.slice(0,7)+'.csv';
+    res.writeHead(200,{'Content-Type':'text/csv; charset=utf-8','Content-Disposition':`attachment; filename="${filename}"`});
+    return res.end(req.method==='HEAD'?undefined:data);
   }
   if (get && path === '/api/work/week') {
     await reconcileDuePause(account.id);
@@ -397,7 +466,7 @@ async function route(req, res) {
     res.writeHead(200, {
       'Content-Type': file.type,
       'Content-Length': info.size,
-      'Content-Disposition': 'inline',
+      'Content-Disposition': file.kind==='vehicle_document'?'attachment':'inline',
     });
     if (req.method === 'HEAD') return res.end();
     const stream = createReadStream(disk);

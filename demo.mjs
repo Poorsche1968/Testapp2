@@ -10,6 +10,8 @@ const mime = {
   '.png': 'image/png',
   '.svg': 'image/svg+xml',
   '.webmanifest': 'application/manifest+json',
+  '.pdf': 'application/pdf',
+  '.csv': 'text/csv; charset=utf-8',
 };
 const port = Number(process.env.DEMO_PORT || 4173);
 http
